@@ -22,7 +22,7 @@ export function DownloadProgress({ model, className }: { model: ModelStatus; cla
       </div>
       {model.downloading ? (
         <p className="mt-1 text-xs text-faint">
-          One-time download. Keep this screen open until it finishes. If you leave, it picks up from the files already saved.
+          One-time download. Keep this screen open until it finishes. Once it is done, Shadow works offline and never downloads it again.
         </p>
       ) : null}
     </div>
