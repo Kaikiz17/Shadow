@@ -1,0 +1,46 @@
+import { describe, expect, it } from "vitest";
+import { THRESHOLDS, deviceSignature, forcedCandidate, gpuDtype, parseOverrides, pickFromBenchmarks, threadCount, upgradeCandidates } from "../../src/lib/chooser";
+
+describe("chooser", () => {
+  it("parses overrides and ignores junk", () => {
+    expect(parseOverrides("?debug=1&force=webgpu-q4&model=lfm2")).toEqual({ debug: true, force: "webgpu-q4", model: "lfm2" });
+    expect(parseOverrides("?force=cuda&model=gemma")).toEqual({ debug: false, force: null, model: null });
+  });
+  it("uses q4f16 only with shader-f16", () => {
+    expect(gpuDtype(true)).toBe("q4f16");
+    expect(gpuDtype(false)).toBe("q4");
+  });
+  it("threads: min(4, cores) when isolated, else 1", () => {
+    expect(threadCount(true, 8)).toBe(4);
+    expect(threadCount(true, 2)).toBe(2);
+    expect(threadCount(false, 8)).toBe(1);
+    expect(threadCount(true, undefined)).toBe(1);
+  });
+  it("tries WebGPU Smart on any adapter, phones included, with q4 when no f16", () => {
+    const c = upgradeCandidates({ gpu: true, f16: false, threads: 4, liteTps: 9 });
+    expect(c.map((x) => `${x.model}/${x.device}/${x.dtype}`)).toEqual(["qwen3/webgpu/q4", "smollm2-360m/wasm/q4"]);
+  });
+  it("skips middle model on one thread or slow Lite", () => {
+    expect(upgradeCandidates({ gpu: false, f16: false, threads: 1, liteTps: 30 }).map((x) => x.model)).toEqual(["qwen3"]);
+    expect(upgradeCandidates({ gpu: false, f16: false, threads: 4, liteTps: 3 })).toEqual([]);
+    expect(upgradeCandidates({ gpu: true, f16: true, threads: 4, liteTps: 3, skipGpu: true })).toEqual([]);
+  });
+  it("picks the first candidate whose benchmark passes", () => {
+    const c = upgradeCandidates({ gpu: true, f16: true, threads: 4, liteTps: 10 });
+    expect(c.map((x) => x.dtype)).toEqual(["q4f16", "q4", "q4"]);
+    expect(pickFromBenchmarks(c, [THRESHOLDS.gpuSmart + 1])?.dtype).toBe("q4f16");
+    expect(pickFromBenchmarks(c, [null, THRESHOLDS.gpuSmart])?.dtype).toBe("q4");
+    expect(pickFromBenchmarks(c, [2, null, THRESHOLDS.mid])?.model).toBe("smollm2-360m");
+    expect(pickFromBenchmarks(c, [null, null, 1])).toBeNull();
+  });
+  it("forced plans bypass checks", () => {
+    expect(forcedCandidate({ debug: true, force: null, model: null }, true)).toBeNull();
+    expect(forcedCandidate({ debug: false, force: "webgpu-q4f16", model: null }, null)).toMatchObject({ model: "qwen3", device: "webgpu", dtype: "q4f16" });
+    expect(forcedCandidate({ debug: false, force: "wasm", model: "lfm2" }, true)).toMatchObject({ device: "wasm", dtype: "q4" });
+    expect(forcedCandidate({ debug: false, force: null, model: "smollm2-360m" }, false)).toMatchObject({ device: "webgpu", dtype: "q4" });
+    expect(forcedCandidate({ debug: false, force: null, model: "qwen3" }, null)).toMatchObject({ device: "wasm", dtype: "int8" });
+  });
+  it("signature changes with isolation", () => {
+    expect(deviceSignature({ cores: 8, f16: false, isolated: true })).not.toBe(deviceSignature({ cores: 8, f16: false, isolated: false }));
+  });
+});
