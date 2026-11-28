@@ -110,7 +110,7 @@ function asset(path: string): string {
   return `${import.meta.env.BASE_URL}${path.replace(/^\//, "")}`;
 }
 
-function configureRuntime(device: ModelDevice, remote: boolean): void {
+function configureRuntime(_device: ModelDevice, remote: boolean): void {
   env.allowRemoteModels = remote;
   env.allowLocalModels = true;
   env.localModelPath = asset("models/");
@@ -124,7 +124,8 @@ function configureRuntime(device: ModelDevice, remote: boolean): void {
   const threads = globalThis.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 1) : 1;
   wasm.numThreads = threads;
   wasm.proxy = false;
-  const build = device === "webgpu" ? "jsep" : "asyncify";
+  // onnxruntime-web 1.31 dropped WebGPU from the "jsep" build (no webgpuInit). The asyncify build serves both WebGPU and WASM.
+  const build = "asyncify";
   const stem = `${location.origin}${asset(`ort/ort-wasm-simd-threaded.${build}`)}`;
   wasm.wasmPaths = {
     mjs: `${stem}.mjs`,
@@ -132,11 +133,25 @@ function configureRuntime(device: ModelDevice, remote: boolean): void {
   };
 }
 
-async function hasWebGPU(): Promise<boolean> {
+/**
+ * Phones are the demo device and WebGPU on them is the least predictable path (driver bugs,
+ * f16 gaps, memory limits). They load the small WASM model unless the URL has ?webgpu=1.
+ */
+function preferWasm(): boolean {
+  const params = new URLSearchParams(location.search);
+  if (params.get("webgpu") === "1") return false;
+  if (params.get("webgpu") === "0") return true;
+  return /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+}
+
+async function hasWebGPU(needsF16: boolean): Promise<boolean> {
+  if (preferWasm()) return false;
   if (!("gpu" in navigator) || !navigator.gpu) return false;
   try {
     const adapter = await navigator.gpu.requestAdapter();
-    return adapter != null;
+    if (adapter == null) return false;
+    // The q4f16 weights need the shader-f16 feature. Without it the first token fails, so use the WASM model instead.
+    return !needsF16 || adapter.features.has("shader-f16");
   } catch {
     return false;
   }
@@ -220,7 +235,7 @@ async function runLoad(): Promise<void> {
   const primary = await resolveSpec(ACTIVE_MODEL);
   const primaryRemote = (await hasLocalWeights(primary.id)) ? null : remoteIdFor(primary);
   const skipWebgpu = sessionStorage.getItem("shadow-skip-webgpu") === "1";
-  const webgpu = !skipWebgpu && primary.device === "webgpu" && (await hasWebGPU());
+  const webgpu = !skipWebgpu && primary.device === "webgpu" && (await hasWebGPU(primary.dtype.includes("f16")));
   if (webgpu) {
     try {
       emit({
@@ -231,22 +246,35 @@ async function runLoad(): Promise<void> {
       return;
     } catch (error) {
       const message = error instanceof Error ? error.message : "WebGPU failed";
-      console.warn("WebGPU model failed, reloading onto WASM", message);
+      console.warn("WebGPU model failed, loading the WASM model instead", message);
       sessionStorage.setItem("shadow-skip-webgpu", "1");
-      location.reload();
-      await new Promise(() => undefined);
-      return;
+      emit({ detail: "WebGPU failed. Loading the smaller WASM model.", fallback: true, progress: null });
+      try {
+        await loadFallback();
+        return;
+      } catch (fallbackError) {
+        console.warn("In-page WASM fallback failed, reloading", fallbackError);
+        location.reload();
+        await new Promise(() => undefined);
+        return;
+      }
     }
   } else if (primary.device === "webgpu") {
     emit({
       detail: skipWebgpu
         ? "WebGPU failed earlier in this tab. Loading the smaller WASM model."
-        : "No WebGPU in this browser. Loading the smaller WASM model.",
+        : preferWasm()
+          ? "Loading the compact model that runs well on phones."
+          : "No usable WebGPU in this browser. Loading the smaller WASM model.",
       fallback: true,
       progress: null,
     });
   }
 
+  await loadFallback();
+}
+
+async function loadFallback(): Promise<void> {
   const fallback = await resolveSpec("fallback");
   const fallbackRemote = (await hasLocalWeights("fallback")) ? null : remoteIdFor(fallback);
   emit({
@@ -323,6 +351,20 @@ export async function generateReply(
       stopping_criteria: stopping,
     });
     if (!text.trim()) text = textFromOutput(output);
+  } catch (error) {
+    if (activeDevice === "webgpu") {
+      // The GPU path died mid-reply. Switch to WASM in this page so the passphrase stays unlocked.
+      sessionStorage.setItem("shadow-skip-webgpu", "1");
+      emit({ phase: "loading", detail: "WebGPU failed. Switching to the smaller WASM model.", fallback: true, progress: null });
+      try {
+        await loadFallback();
+      } catch (fallbackError) {
+        emit({ phase: "error", error: fallbackError instanceof Error ? fallbackError.message : "The model failed to load.", progress: null });
+        throw fallbackError;
+      }
+      throw new Error("WebGPU failed on this device, so Shadow switched to the smaller model. Send your message again.");
+    }
+    throw error;
   } finally {
     if (stopNow === stopping) stopNow = null;
   }

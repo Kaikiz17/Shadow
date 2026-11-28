@@ -114,8 +114,6 @@ function securityPlugin(): Plugin {
       const keep = new Set([
         "ort-wasm-simd-threaded.asyncify.mjs",
         "ort-wasm-simd-threaded.asyncify.wasm",
-        "ort-wasm-simd-threaded.jsep.mjs",
-        "ort-wasm-simd-threaded.jsep.wasm",
       ]);
       for (const name of readdirSync(src)) {
         if (keep.has(name)) copyFileSync(path.join(src, name), path.join(dest, name));
