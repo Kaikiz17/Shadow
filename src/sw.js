@@ -72,8 +72,17 @@ async function serveShell(request) {
     (await matchPrecache(relative)) ||
     (await matchPrecache(url.pathname)) ||
     (await matchPrecache(decodeURIComponent(relative)));
-  if (hit) return hit;
-  return fetch(request);
+  if (hit) return isolateSameOrigin(hit, request);
+  return isolateSameOrigin(await fetch(request), request);
+}
+
+// Worker scripts (onnxruntime spawns pthread workers from its .mjs file) must carry
+// COEP themselves, otherwise Chrome blocks them with ERR_BLOCKED_BY_RESPONSE.
+function isolateSameOrigin(response, request) {
+  if (!response || response.type === "opaque" || response.type === "opaqueredirect" || response.status === 206 || response.status === 101) {
+    return response;
+  }
+  return isolate(response);
 }
 
 function isolate(response) {
