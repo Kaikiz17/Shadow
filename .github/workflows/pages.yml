@@ -37,8 +37,8 @@ jobs:
         run: npm run build
         env:
           GITHUB_PAGES: "true"
-          # Project site: https://kaikiz17.github.io/shadow/
-          VITE_BASE: /shadow/
+          # Project site: https://kaikiz17.github.io/Shadow/
+          VITE_BASE: /Shadow/
           VITE_MODEL_SOURCE: huggingface
           # Set this to your Hugging Face model id after you publish a fine-tune.
           # Leave it empty to keep the public Qwen2.5-0.5B base weights.

@@ -1,6 +1,6 @@
 # Showcase draft
 
-Post this on X. The site is https://kaikiz17.github.io/shadow/ and the repo is https://github.com/Kaikiz17/shadow.
+Post this on X. The site is https://kaikiz17.github.io/Shadow/ and the repo is https://github.com/Kaikiz17/Shadow.
 
 ---
 
@@ -16,8 +16,8 @@ GPU: RTX 3060, Texas, US
 Active GPU time: 90.3 minutes (the contest asks for about 70)
 Cost: $0.38. Cap was $1.50. No instances left running.
 Eval: two LoRA attempts, both worse than the untouched Qwen checkpoint, so the site keeps the base weights. The larger eval (20 persona prompts, 60 knowledge prompts) went from persona 0.894 to 0.818 and knowledge 0.950 to 0.917. The first attempt (12 and 12) went from persona 0.931 to 0.889 and knowledge 0.917 to 0.750. The adapter repeated words and dropped facts.
-Demo: https://kaikiz17.github.io/shadow/
-Code: https://github.com/Kaikiz17/shadow
+Demo: https://kaikiz17.github.io/Shadow/
+Code: https://github.com/Kaikiz17/Shadow
 
 Camera Q&A is not in the build. A second vision model was too likely to run a mid-range phone out of memory and take the chat down with it.
 
@@ -25,4 +25,4 @@ Camera Q&A is not in the build. A second vision model was too likely to run a mi
 
 Shorter version if the thread has to be one post:
 
-Built Shadow for the @vast_ai Fall 2026 Showcase. #BuiltOnVast An on-device browser assistant: Qwen2.5-0.5B on WebGPU, SmolLM2 on WASM when WebGPU is missing, encrypted chats, and a counter that stays at 0 bytes sent. Two LoRA attempts on an RTX 3060 (90.3 active GPU minutes, $0.38). Reused Qwen, SmolLM2, smol-smoltalk, Transformers.js, ONNX Runtime. Knowledge 0.950 → 0.917 and persona 0.894 → 0.818, so the site keeps the base model. Demo: https://kaikiz17.github.io/shadow/
+Built Shadow for the @vast_ai Fall 2026 Showcase. #BuiltOnVast An on-device browser assistant: Qwen2.5-0.5B on WebGPU, SmolLM2 on WASM when WebGPU is missing, encrypted chats, and a counter that stays at 0 bytes sent. Two LoRA attempts on an RTX 3060 (90.3 active GPU minutes, $0.38). Reused Qwen, SmolLM2, smol-smoltalk, Transformers.js, ONNX Runtime. Knowledge 0.950 → 0.917 and persona 0.894 → 0.818, so the site keeps the base model. Demo: https://kaikiz17.github.io/Shadow/
