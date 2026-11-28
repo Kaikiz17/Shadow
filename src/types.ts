@@ -59,6 +59,7 @@ export type NetState = {
   externalBlocked: number;
   externalSucceeded: number;
   sameOrigin: number;
+  modelDownloads?: number;
   log: NetAttempt[];
 };
 

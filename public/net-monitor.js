@@ -7,6 +7,7 @@
     externalBlocked: 0,
     externalSucceeded: 0,
     sameOrigin: 0,
+    modelDownloads: 0,
     log: [],
   };
   const listeners = new Set();
@@ -20,6 +21,7 @@
       externalBlocked: state.externalBlocked,
       externalSucceeded: state.externalSucceeded,
       sameOrigin: state.sameOrigin,
+      modelDownloads: state.modelDownloads,
       log: state.log.map((entry) => ({ ...entry })),
     };
   }
@@ -32,7 +34,10 @@
   function record(entry) {
     state.attempts += 1;
     state.bytesSent += entry.bytesSent || 0;
-    if (entry.external) {
+    if (entry.external && entry.model) {
+      // One-time model weight download from Hugging Face: a body-less GET, nothing of yours leaves.
+      state.modelDownloads += 1;
+    } else if (entry.external) {
       state.externalAttempts += 1;
       if (entry.blocked) state.externalBlocked += 1;
       if (entry.ok && !entry.blocked) state.externalSucceeded += 1;
@@ -52,6 +57,16 @@
       return parsed.origin !== location.origin;
     } catch {
       return true;
+    }
+  }
+
+  function isModelDownload(url, method, bytes) {
+    if (bytes !== 0 || (method !== "GET" && method !== "HEAD")) return false;
+    try {
+      const host = new URL(url, location.href).hostname;
+      return host === "huggingface.co" || host.endsWith(".huggingface.co") || host === "hf.co" || host.endsWith(".hf.co");
+    } catch {
+      return false;
     }
   }
 
@@ -80,6 +95,7 @@
       (typeof Request !== "undefined" && input instanceof Request ? input.method : "GET");
     const bytes = bodySize(init && "body" in init ? init.body : null);
     const external = isExternal(url);
+    const model = external && isModelDownload(url, String(method || "GET").toUpperCase(), bytes);
     const started = performance.now();
     try {
       const response = await originalFetch(input, init);
@@ -89,6 +105,7 @@
         url: String(url).slice(0, 180),
         bytesSent: bytes,
         external,
+        model,
         blocked: false,
         ok: true,
         status: response.status,
@@ -103,6 +120,7 @@
         url: String(url).slice(0, 180),
         bytesSent: 0,
         external,
+        model,
         blocked: true,
         ok: false,
         status: 0,

@@ -168,6 +168,7 @@ export function MonitorDialog({
             <Stat label="Blocked" value={String(net.blocked)} />
             <Stat label="Same-origin reads" value={String(net.sameOrigin)} />
             <Stat label="External allowed" value={String(net.externalSucceeded)} />
+            <Stat label="Model downloads" value={String(net.modelDownloads ?? 0)} />
           </dl>
           <Button
             className="mt-4"
