@@ -1,0 +1,6 @@
+{
+  "label": "Qwen2.5-0.5B-Instruct",
+  "dtype": "q4f16",
+  "device": "webgpu",
+  "parameters": "0.5B"
+}

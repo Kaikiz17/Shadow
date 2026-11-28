@@ -1,0 +1,7 @@
+{
+  "label": "Shadow Qwen2.5-0.5B",
+  "dtype": "q8",
+  "device": "webgpu",
+  "parameters": "0.5B",
+  "onnx": "onnx/model_quantized.onnx"
+}

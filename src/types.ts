@@ -1,0 +1,69 @@
+export type Role = "user" | "assistant";
+
+export type ChatMessage = {
+  id: string;
+  role: Role;
+  content: string;
+};
+
+export type ChatMeta = {
+  id: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+  expiresAt: number | null;
+  ttlMs: number | null;
+};
+
+export type SecretPayload = {
+  v: 1;
+  title: string;
+  messages: ChatMessage[];
+};
+
+export type StoredChat = {
+  id: string;
+  createdAt: number;
+  updatedAt: number;
+  expiresAt: number | null;
+  ttlMs: number | null;
+  iv: Uint8Array;
+  ciphertext: ArrayBuffer;
+};
+
+export type VaultMeta = {
+  salt: Uint8Array;
+  iterations: number;
+  iv: Uint8Array;
+  verifier: ArrayBuffer;
+};
+
+export type NetAttempt = {
+  kind: string;
+  method: string;
+  url: string;
+  bytesSent: number;
+  external: boolean;
+  blocked: boolean;
+  ok: boolean;
+  status: number;
+  error: string;
+  ms: number;
+};
+
+export type NetState = {
+  bytesSent: number;
+  attempts: number;
+  blocked: number;
+  externalAttempts: number;
+  externalBlocked: number;
+  externalSucceeded: number;
+  sameOrigin: number;
+  log: NetAttempt[];
+};
+
+export type LeakProbe = {
+  kind: string;
+  result: "blocked" | "succeeded" | "failed";
+  detail: string;
+};

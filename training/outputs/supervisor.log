@@ -1,0 +1,34 @@
+2026-11-27T09:54:24Z offer 29182841 RTX 3060 $0.1339/hr Texas, US rel=0.998098
+2026-11-27T09:54:25Z instance 62838577
+2026-11-27T09:54:26Z status running ssh ssh5.vast.ai:34194
+2026-11-27T09:54:42Z status running ssh ssh5.vast.ai:34194
+2026-11-27T09:54:58Z status running ssh ssh5.vast.ai:34194
+2026-11-27T09:55:14Z status running ssh ssh5.vast.ai:34194
+2026-11-27T09:55:30Z status running ssh ssh5.vast.ai:34194
+2026-11-27T09:55:47Z status running ssh ssh5.vast.ai:34194
+2026-11-27T09:56:03Z status running ssh ssh5.vast.ai:34194
+2026-11-27T09:56:20Z status running ssh ssh5.vast.ai:34194
+2026-11-27T09:56:36Z status running ssh ssh5.vast.ai:34194
+2026-11-27T09:56:53Z status running ssh ssh5.vast.ai:34194
+2026-11-27T09:57:09Z status running ssh ssh5.vast.ai:34194
+2026-11-27T09:57:26Z status running ssh ssh5.vast.ai:34194
+2026-11-27T09:57:42Z status running ssh ssh5.vast.ai:34194
+2026-11-27T09:57:59Z status running ssh ssh5.vast.ai:34194
+2026-11-27T09:58:15Z status running ssh ssh5.vast.ai:34194
+2026-11-27T09:58:32Z status running ssh ssh5.vast.ai:34194
+2026-11-27T09:59:23Z resuming 62838577
+2026-11-27T09:59:24Z status rebooting ssh ssh5.vast.ai:34194
+2026-11-27T09:59:24Z ssh ready
+2026-11-27T09:59:24Z copy training files
+2026-11-27T09:59:25Z training started
+2026-11-27T09:59:26Z elapsed 0 min estimated $0.00
+2026-11-27T10:00:27Z elapsed 1 min estimated $0.00
+2026-11-27T10:01:28Z elapsed 2 min estimated $0.01
+2026-11-27T10:02:29Z elapsed 3 min estimated $0.01
+2026-11-27T10:03:30Z elapsed 4 min estimated $0.01
+2026-11-27T10:04:31Z elapsed 5 min estimated $0.01
+2026-11-27T10:05:32Z elapsed 6 min estimated $0.01
+2026-11-27T10:06:33Z result done
+2026-11-27T10:06:36Z destroy 62838577
+2026-11-27T10:06:45Z instances_after []
+2026-11-27T10:06:46Z {"gpu": "RTX 3060", "location": "Texas, US", "dollars_per_hour": 0.14681481481481481, "instance_id": "62838577", "image": "pytorch/pytorch:2.4.0-cuda12.4-cudnn9-runtime", "started_at": "2026-11-27T09:54:25.554549+00:00", "running_at": "2026-11-27T09:59:24.685821+00:00", "ended_at": "2026-11-27T10:06:46.068632+00:00", "rental_minutes": 7.4, "active_gpu_minutes": 6.0, "estimated_cost": 0.018, "credit_before": 4.6844869047, "credit_after": 4.6246499637, "credit_spent": 0.0598, "result": "done", "attempt": 2, "gpu_hour_met": false}

@@ -1,0 +1,6 @@
+{
+  "label": "SmolLM2-135M-Instruct",
+  "dtype": "int8",
+  "device": "wasm",
+  "parameters": "135M"
+}

@@ -1,0 +1,113 @@
+import { cleanupOutdatedCaches, matchPrecache, precache } from "workbox-precaching";
+
+precache(self.__WB_MANIFEST);
+cleanupOutdatedCaches();
+
+self.addEventListener("install", () => {
+  self.skipWaiting();
+});
+
+self.addEventListener("activate", (event) => {
+  event.waitUntil(self.clients.claim());
+});
+
+const MODEL_CACHE = "shadow-models";
+
+self.addEventListener("fetch", (event) => {
+  const url = new URL(event.request.url);
+  if (event.request.method !== "GET") return;
+
+  if (event.request.mode === "navigate") {
+    event.respondWith(serveNavigation());
+    return;
+  }
+
+  if (url.origin === self.location.origin && url.pathname.includes("/models/")) {
+    event.respondWith(cacheModel(event.request));
+    return;
+  }
+
+  if (url.origin === self.location.origin) {
+    event.respondWith(serveShell(event.request));
+  }
+});
+
+async function serveNavigation() {
+  const shell = await findShell();
+  if (!shell) {
+    try {
+      return isolate(await fetch(new URL("index.html", self.registration.scope)));
+    } catch {
+      return Response.error();
+    }
+  }
+  return isolate(shell);
+}
+
+async function findShell() {
+  const scopePath = new URL(self.registration.scope).pathname.replace(/\/$/, "");
+  const candidates = ["index.html", "/index.html", `${scopePath}/index.html`];
+  for (const name of candidates) {
+    const hit = await matchPrecache(name);
+    if (hit) return hit;
+  }
+  const names = await caches.keys();
+  for (const name of names) {
+    if (!name.includes("precache")) continue;
+    const cache = await caches.open(name);
+    const keys = await cache.keys();
+    const index = keys.find((request) => request.url.endsWith("/index.html"));
+    if (!index) continue;
+    const hit = await cache.match(index);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+async function serveShell(request) {
+  const url = new URL(request.url);
+  const scopePath = new URL(self.registration.scope).pathname;
+  const relative = url.pathname.startsWith(scopePath) ? url.pathname.slice(scopePath.length) : url.pathname.replace(/^\//, "");
+  const hit =
+    (await matchPrecache(relative)) ||
+    (await matchPrecache(url.pathname)) ||
+    (await matchPrecache(decodeURIComponent(relative)));
+  if (hit) return hit;
+  return fetch(request);
+}
+
+function isolate(response) {
+  const headers = new Headers(response.headers);
+  headers.set("Cross-Origin-Opener-Policy", "same-origin");
+  headers.set("Cross-Origin-Embedder-Policy", "require-corp");
+  headers.set("Cross-Origin-Resource-Policy", "same-origin");
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+async function cacheModel(request) {
+  const cache = await caches.open(MODEL_CACHE);
+  const clean = new URL(request.url);
+  clean.search = "";
+  const key = clean.toString();
+  const cached = await cache.match(key);
+  if (cached) return cached;
+  const response = await fetch(request);
+  if (response.ok && response.status !== 206 && !request.headers.has("range")) {
+    const copy = response.clone();
+    cache.put(key, copy).then(
+      () => notify({ ok: true, url: key }),
+      (error) => notify({ ok: false, url: key, error: String(error) }),
+    );
+  }
+  return response;
+}
+
+function notify(data) {
+  self.clients.matchAll({ includeUncontrolled: true }).then((clients) => {
+    for (const client of clients) client.postMessage({ type: "shadow-model-cached", ...data });
+  });
+}

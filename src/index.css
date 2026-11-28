@@ -1,0 +1,51 @@
+@import "tailwindcss";
+@import "@fontsource-variable/source-sans-3/wght.css";
+@import "@fontsource-variable/source-serif-4/wght.css";
+
+@theme {
+  --font-sans: "Source Sans 3 Variable", ui-sans-serif, system-ui, sans-serif;
+  --font-serif: "Source Serif 4 Variable", "Iowan Old Style", Palatino, Georgia, serif;
+  --color-ink: #12130f;
+  --color-ink-raised: #1c1e18;
+  --color-ink-sunken: #0c0d0a;
+  --color-line: #34382c;
+  --color-paper: #f3efe4;
+  --color-muted: #c4bfb1;
+  --color-faint: #8f8b7d;
+  --color-seal: #d6f26a;
+  --color-seal-ink: #172006;
+  --color-danger: #ff6b57;
+  --color-warn: #e6b450;
+}
+
+:root {
+  --kb: 0px;
+  color-scheme: dark;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--color-ink);
+  color: var(--color-paper);
+  font-family: var(--font-sans);
+}
+
+::selection {
+  background: #d6f26a;
+  color: #172006;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
