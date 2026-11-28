@@ -357,6 +357,9 @@
       listener(snapshot());
       return () => listeners.delete(listener);
     },
+    noteModelDownload: function (url) {
+      record({ kind: "model", method: "GET", url: String(url).slice(0, 180), bytesSent: 0, external: true, model: true, blocked: false, ok: true, status: 200, error: "", ms: 0 });
+    },
     leakTest,
   };
 })();

@@ -35,6 +35,7 @@ export function App() {
           net={net}
           onCreate={(passphrase, confirm) => void vault.createVault(passphrase, confirm)}
           onUnlock={(passphrase) => void vault.unlock(passphrase)}
+          onReset={() => void vault.resetVault()}
           onOpenMonitor={() => setPanel("monitor")}
           onOpenSettings={() => setPanel("settings")}
         />

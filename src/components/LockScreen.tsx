@@ -5,6 +5,8 @@ import type { NetState } from "../types";
 import { Seal, Wordmark } from "./Seal";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from "./ui/dialog";
+import { DownloadProgress } from "./DownloadProgress";
 
 export function LockScreen({
   mode,
@@ -16,6 +18,7 @@ export function LockScreen({
   onUnlock,
   onOpenMonitor,
   onOpenSettings,
+  onReset,
 }: {
   mode: "create" | "unlock";
   busy: boolean;
@@ -26,7 +29,9 @@ export function LockScreen({
   onUnlock: (passphrase: string) => void;
   onOpenMonitor: () => void;
   onOpenSettings: () => void;
+  onReset: () => void;
 }) {
+  const [forgot, setForgot] = useState(false);
   const [passphrase, setPassphrase] = useState("");
   const [confirm, setConfirm] = useState("");
   const [visible, setVisible] = useState(false);
@@ -57,7 +62,7 @@ export function LockScreen({
         </h1>
         <p className="mt-3 text-sm leading-6 text-muted">
           {mode === "create"
-            ? "It encrypts chats in this browser. Shadow does not store it. If you forget it, wipe the app and start over."
+            ? "It locks your chats on this phone. Shadow never stores or sends it. Pick something you will remember."
             : "Shadow locks when you reload. The passphrase never leaves this page."}
         </p>
         <label className="mt-8 text-sm text-muted" htmlFor="passphrase">
@@ -108,14 +113,45 @@ export function LockScreen({
         <Button className="mt-6" type="submit" data-testid={mode === "create" ? "create-vault" : "unlock"} disabled={busy}>
           {busy ? "Working…" : mode === "create" ? "Create vault" : "Unlock"}
         </Button>
-        <p className="mt-auto pt-8 text-sm text-faint" data-testid="model-line">
-          {model.phase === "ready"
-            ? `${model.label} is ready · ${model.backend}`
-            : model.phase === "error"
-              ? model.error
-              : model.detail}
-          {model.progress != null && model.phase === "loading" ? ` · ${Math.round(model.progress)}%` : ""}
-        </p>
+        {mode === "unlock" ? (
+          <button type="button" data-testid="forgot" className="mt-4 self-start text-sm text-faint underline" onClick={() => setForgot(true)}>
+            Forgot passphrase? Start fresh
+          </button>
+        ) : null}
+        <div className="mt-auto pt-8" data-testid="model-line">
+          {model.phase === "loading" ? (
+            <DownloadProgress model={model} />
+          ) : (
+            <p className="text-sm text-faint">{model.phase === "ready" ? `${model.label} is ready, on this device` : model.error}</p>
+          )}
+        </div>
+        <Dialog open={forgot} onOpenChange={setForgot}>
+          <DialogContent>
+            <div className="px-5 py-5">
+              <DialogTitle className="font-serif text-2xl">Start fresh?</DialogTitle>
+              <DialogDescription className="mt-2 text-sm leading-6 text-muted">
+                Your passphrase can't be recovered, because it never leaves this device. Starting fresh permanently deletes every saved chat. The AI model stays downloaded.
+              </DialogDescription>
+              <div className="mt-5 flex gap-2">
+                <Button variant="outline" onClick={() => setForgot(false)}>
+                  Cancel
+                </Button>
+                <Button
+                  variant="danger"
+                  data-testid="forgot-confirm"
+                  disabled={busy}
+                  onClick={() => {
+                    setForgot(false);
+                    setPassphrase("");
+                    onReset();
+                  }}
+                >
+                  Delete chats and start fresh
+                </Button>
+              </div>
+            </div>
+          </DialogContent>
+        </Dialog>
       </form>
     </main>
   );

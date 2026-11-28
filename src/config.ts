@@ -42,9 +42,10 @@ export const MODEL_DEFAULTS: Record<ModelId, ModelSpec> = {
   },
 };
 
-export const MAX_NEW_TOKENS = 128;
+export const MAX_NEW_TOKENS = 256;
 export const MAX_INPUT_CHARS = 4000;
-export const CONTEXT_CHAR_BUDGET = 6000;
+export const CONTEXT_CHAR_BUDGET = 4500;
+export const MAX_FILE_CHARS = 3000;
 
 /**
  * Public Hugging Face repos. GitHub rejects files over 100 MB, and the ONNX

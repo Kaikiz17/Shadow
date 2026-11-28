@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { pagesLoadsFromHuggingFace } from "../config";
-import type { ModelStatus } from "../lib/engine";
+import { setModelChoice, type ModelStatus } from "../lib/engine";
 import { formatBytes } from "../lib/time";
 import { wipeAndReload } from "../lib/wipe";
 import type { NetState } from "../types";
@@ -96,6 +96,34 @@ export function SettingsDialog({
                   {model.tokensPerSec != null ? ` · ${model.tokensPerSec.toFixed(1)} tok/s on the last reply` : ""}
                 </p>
                 <p className="text-muted">{model.detail}</p>
+                <div className="mt-3 grid grid-cols-3 gap-2" role="radiogroup" aria-label="Model">
+                  {(
+                    [
+                      ["auto", "Auto", "Smart when this device can run it"],
+                      ["smart", "Smart", "Qwen2.5-0.5B, better answers"],
+                      ["fast", "Fast", "SmolLM2-135M, quickest"],
+                    ] as const
+                  ).map(([id, name, hint]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      role="radio"
+                      aria-checked={model.choice === id}
+                      data-testid={`model-${id}`}
+                      onClick={() => setModelChoice(id)}
+                      className={`rounded-md border px-2 py-2 text-left ${model.choice === id ? "border-seal bg-ink-sunken" : "border-line"}`}
+                    >
+                      <span className="block font-medium text-paper">{name}</span>
+                      <span className="block text-xs leading-4 text-faint">{hint}</span>
+                    </button>
+                  ))}
+                </div>
+                {model.choice === "smart" && model.tier === "smart" && model.backend === "WASM" ? (
+                  <p className="mt-2 text-xs text-faint">No fast GPU here, so Smart runs on the CPU: a bigger download and slower replies.</p>
+                ) : null}
+                {model.choice !== "fast" && model.tier === "fast" && model.fallback ? (
+                  <p className="mt-2 text-xs text-faint">Smart did not run on this device, so Shadow switched to Fast.</p>
+                ) : null}
               </section>
               <section>
                 <h2 className="font-medium text-paper">Install</h2>

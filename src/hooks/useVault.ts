@@ -3,6 +3,7 @@ import { PBKDF2_ITERATIONS, VERIFIER_TEXT, decryptUtf8, deriveKey, encryptUtf8 }
 import {
   createChat,
   deleteChat,
+  deleteDatabase,
   deleteExpired,
   hasVault,
   listChats,
@@ -238,6 +239,28 @@ export function useVault() {
     setChats((current) => sortChats(current.map((chat) => (chat.id === id ? merged : chat))));
   }
 
+  /** Forgot passphrase: delete the encrypted chats and vault check. Cached model files are kept. */
+  async function resetVault() {
+    cancelGeneration();
+    setBusy(true);
+    try {
+      await deleteDatabase();
+      keyRef.current = null;
+      cacheRef.current = new Map();
+      activeRef.current = null;
+      setChats([]);
+      setActiveId(null);
+      setMessages([]);
+      setTombstone(false);
+      setError(null);
+      setPhase("create");
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not delete the vault.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   const active = chats.find((chat) => chat.id === activeId) ?? null;
 
   return {
@@ -252,6 +275,7 @@ export function useVault() {
     createVault,
     unlock,
     lock,
+    resetVault,
     selectChat,
     newChat,
     removeChat,

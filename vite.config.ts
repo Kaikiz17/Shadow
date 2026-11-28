@@ -152,11 +152,12 @@ export default defineConfig({
       injectManifest: {
         rollupFormat: "iife",
         globPatterns: ["**/*.{js,css,html,svg,png,ico,webmanifest,wasm,mjs,woff2}"],
-        globIgnores: ["**/models/**", "**/*.onnx", "**/*.onnx_data"],
+        globIgnores: ["**/models/**", "**/*.onnx", "**/*.onnx_data", "assets/*.wasm"],
         maximumFileSizeToCacheInBytes: 32 * 1024 * 1024,
       },
     }),
   ],
+  worker: { format: "es" },
   server: { host: "0.0.0.0", port: 47291, strictPort: true },
   preview: { host: "0.0.0.0", port: 47291, strictPort: true },
 });

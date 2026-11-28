@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
 import { MAX_INPUT_CHARS } from "../config";
-import { cancelGeneration, generateReply, type ModelStatus } from "../lib/engine";
+import { cancelGeneration, generateReply, retryModel, type ModelStatus } from "../lib/engine";
+import { ACCEPT, attachmentNote, readAttachment } from "../lib/files";
+import { DownloadProgress } from "./DownloadProgress";
 import { formatRemaining, TTL_OPTIONS, ttlIdFromMs, type TtlId } from "../lib/time";
-import type { ChatMessage, ChatMeta, NetState } from "../types";
+import type { Attachment, ChatMessage, ChatMeta, NetState } from "../types";
 import { Seal, Wordmark } from "./Seal";
 import { Button } from "./ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "./ui/dialog";
@@ -32,6 +34,9 @@ export function ChatScreen(props: Props) {
   const [generating, setGenerating] = useState(false);
   const [chatsOpen, setChatsOpen] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
+  const [attachment, setAttachment] = useState<Attachment | null>(null);
+  const [lastFailed, setLastFailed] = useState<{ text: string; attachment: Attachment | null } | null>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   const coarse = useRef(false);
@@ -50,13 +55,22 @@ export function ChatScreen(props: Props) {
   const remaining =
     props.active?.expiresAt != null ? formatRemaining(props.active.expiresAt - props.now) : null;
 
-  async function send() {
-    const text = draft.trim();
+  async function send(retry?: { text: string; attachment: Attachment | null }) {
+    const text = retry ? retry.text : draft.trim();
+    const file = retry ? retry.attachment : attachment;
     const chat = props.active;
-    if (!text || !chat || !ready || generating) return;
-    setDraft("");
+    if ((!text && !file) || !chat || !ready || generating) return;
+    if (!retry) {
+      setDraft("");
+      setAttachment(null);
+    }
     setSendError(null);
-    const user = { id: crypto.randomUUID(), role: "user" as const, content: text };
+    setLastFailed(null);
+    const user: ChatMessage = { id: crypto.randomUUID(), role: "user", content: text };
+    if (file) {
+      user.attachment = file;
+      if (file.kind === "image" && !text) user.content = "What is in this picture?";
+    }
     const assistant = { id: crypto.randomUUID(), role: "assistant" as const, content: "" };
     const seeded = [...props.messages, user, assistant];
     setGenerating(true);
@@ -67,6 +81,9 @@ export function ChatScreen(props: Props) {
         (chunk) => {
           assistant.content += chunk;
           void props.onSave(chat.id, seeded.map((message) => (message.id === assistant.id ? { ...assistant } : message)), false);
+        },
+        () => {
+          assistant.content = "";
         },
       );
       assistant.content = result.text || assistant.content;
@@ -81,6 +98,7 @@ export function ChatScreen(props: Props) {
     } catch (error) {
       const message = error instanceof Error ? error.message : "The reply failed.";
       setSendError(message);
+      setLastFailed({ text, attachment: file ?? null });
       assistant.content = assistant.content.trim() || `The reply stopped. ${message}`;
       await props.onSave(
         chat.id,
@@ -141,9 +159,9 @@ export function ChatScreen(props: Props) {
                 {props.model.phase === "ready" ? props.model.label : props.model.detail}
               </p>
               <p className="text-xs text-faint tabular-nums">
-                {props.model.backend || "Starting"}
-                {" · "}
-                {props.model.tokensPerSec == null ? "— tok/s" : `${props.model.tokensPerSec.toFixed(1)} tok/s`}
+                {props.model.phase === "ready" ? (props.model.backend === "WebGPU" ? "GPU" : "On-device") : props.model.phase === "error" ? "Stopped" : "Loading"}
+                {props.model.tokensPerSec == null ? "" : ` · ${props.model.tokensPerSec.toFixed(1)} tok/s`}
+                {props.model.firstTokenMs == null ? "" : ` · first word ${(props.model.firstTokenMs / 1000).toFixed(1)}s`}
               </p>
             </div>
             {props.active ? (
@@ -173,11 +191,6 @@ export function ChatScreen(props: Props) {
               </p>
             ) : null}
           </div>
-          {props.model.fallback && props.model.phase === "ready" ? (
-            <p className="border-b border-line bg-ink-sunken px-4 py-2 text-sm leading-5 text-warn">
-              This browser is using {props.model.label} on WASM because WebGPU is missing or failed. It is slower than Qwen2.5-0.5B. The fine-tune applies to the Qwen model when WebGPU is available.
-            </p>
-          ) : null}
           <div
             ref={scroller}
             data-testid="message-list"
@@ -205,8 +218,9 @@ export function ChatScreen(props: Props) {
                   className={message.role === "user" ? "ml-auto max-w-[85%] rounded-2xl bg-ink-raised px-4 py-3" : "max-w-[90%]"}
                 >
                   <p className="text-xs uppercase tracking-wide text-faint">{message.role === "user" ? "You" : "Shadow"}</p>
+                  {message.attachment ? <AttachmentChip attachment={message.attachment} /> : null}
                   <p className={message.role === "assistant" ? "mt-1 whitespace-pre-wrap break-words font-serif text-lg leading-7" : "mt-1 whitespace-pre-wrap break-words text-sm leading-6"}>
-                    {message.content || (generating ? "…" : "")}
+                    {message.content || (generating ? <span className="animate-pulse" data-testid="typing">…</span> : "")}
                   </p>
                 </article>
               ))}
@@ -217,19 +231,68 @@ export function ChatScreen(props: Props) {
             className="border-t border-line px-3 py-3"
             style={{ paddingBottom: "calc(0.75rem + env(safe-area-inset-bottom) + var(--kb))" }}
           >
+            {props.model.phase === "loading" ? <DownloadProgress model={props.model} className="mx-auto mb-3 max-w-2xl" /> : null}
             {props.model.phase === "error" ? (
-              <p className="mb-2 text-sm text-danger" data-testid="model-error">
-                {props.model.error}
-              </p>
+              <div className="mx-auto mb-2 flex max-w-2xl items-center gap-3">
+                <p className="flex-1 text-sm text-danger" data-testid="model-error">
+                  {props.model.error}
+                </p>
+                <Button size="sm" variant="outline" data-testid="model-retry" onClick={() => retryModel()}>
+                  Retry
+                </Button>
+              </div>
             ) : null}
-            {sendError ? <p className="mb-2 text-sm text-danger">{sendError}</p> : null}
+            {sendError ? (
+              <div className="mx-auto mb-2 flex max-w-2xl items-center gap-3">
+                <p className="flex-1 text-sm text-danger" data-testid="send-error">{sendError}</p>
+                {lastFailed && ready ? (
+                  <Button size="sm" variant="outline" data-testid="send-retry" onClick={() => void send(lastFailed)}>
+                    Try again
+                  </Button>
+                ) : null}
+              </div>
+            ) : null}
+            {attachment ? (
+              <div className="mx-auto mb-2 flex max-w-2xl items-start gap-2" data-testid="pending-attachment">
+                <div className="min-w-0 flex-1">
+                  <AttachmentChip attachment={attachment} />
+                  {attachmentNote(attachment) ? <p className="mt-1 text-xs text-faint">{attachmentNote(attachment)}</p> : null}
+                </div>
+                <Button size="sm" variant="ghost" aria-label="Remove file" onClick={() => setAttachment(null)}>
+                  ✕
+                </Button>
+              </div>
+            ) : null}
             <div className="mx-auto flex max-w-2xl items-end gap-2">
+              <input
+                ref={fileInput}
+                type="file"
+                accept={ACCEPT}
+                className="hidden"
+                data-testid="file-input"
+                onChange={(event) => {
+                  const picked = event.target.files?.[0];
+                  event.target.value = "";
+                  if (!picked) return;
+                  void readAttachment(picked).then(setAttachment, () => setSendError("That file could not be read."));
+                }}
+              />
+              <Button
+                variant="outline"
+                size="icon"
+                aria-label="Attach a file"
+                data-testid="attach"
+                disabled={props.tombstone || !props.active || generating}
+                onClick={() => fileInput.current?.click()}
+              >
+                <span aria-hidden="true">＋</span>
+              </Button>
               <Textarea
                 data-testid="composer"
                 rows={1}
                 value={draft}
                 maxLength={MAX_INPUT_CHARS}
-                placeholder={ready ? "Message Shadow" : "The model is still loading"}
+                placeholder={ready ? "Message Shadow" : props.model.phase === "error" ? "Tap Retry above" : "Getting ready…"}
                 disabled={!ready || props.tombstone || !props.active}
                 onChange={(event) => setDraft(event.target.value)}
                 onKeyDown={onKeyDown}
@@ -243,7 +306,7 @@ export function ChatScreen(props: Props) {
                   Stop
                 </Button>
               ) : (
-                <Button type="submit" data-testid="send" disabled={!ready || !draft.trim() || !props.active || props.tombstone}>
+                <Button type="submit" data-testid="send" disabled={!ready || (!draft.trim() && !attachment) || !props.active || props.tombstone}>
                   Send
                 </Button>
               )}
@@ -313,5 +376,14 @@ function ChatList({
         );
       })}
     </ul>
+  );
+}
+
+function AttachmentChip({ attachment }: { attachment: Attachment }) {
+  return (
+    <div className="mt-1 inline-flex max-w-full items-center gap-2 rounded-md border border-line bg-ink-sunken px-2 py-1 text-xs text-muted" data-testid="attachment-chip">
+      {attachment.thumb ? <img src={attachment.thumb} alt="" className="h-12 w-12 rounded object-cover" /> : <span aria-hidden="true">📄</span>}
+      <span className="truncate">{attachment.name}</span>
+    </div>
   );
 }

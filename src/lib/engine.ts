@@ -1,24 +1,8 @@
-import {
-  InterruptableStoppingCriteria,
-  TextStreamer,
-  env,
-  pipeline,
-  type DataType,
-  type TextGenerationPipeline,
-} from "@huggingface/transformers";
-import {
-  ACTIVE_MODEL,
-  CONTEXT_CHAR_BUDGET,
-  MAX_NEW_TOKENS,
-  MODEL_DEFAULTS,
-  REMOTE_REPOS,
-  pagesLoadsFromHuggingFace,
-  type ModelDevice,
-  type ModelId,
-  type ModelSpec,
-} from "../config";
+import { CONTEXT_CHAR_BUDGET, MAX_NEW_TOKENS, REMOTE_REPOS, pagesLoadsFromHuggingFace } from "../config";
 import { PERSONA_PROMPT } from "../persona";
 import type { ChatMessage } from "../types";
+
+export type ModelChoice = "auto" | "smart" | "fast";
 
 export type ModelStatus = {
   phase: "loading" | "ready" | "error";
@@ -26,42 +10,73 @@ export type ModelStatus = {
   backend: "WebGPU" | "WASM" | "";
   detail: string;
   progress: number | null;
+  loadedBytes: number | null;
+  totalBytes: number | null;
+  downloading: boolean;
   error: string | null;
   fallback: boolean;
+  tier: "smart" | "fast" | null;
+  choice: ModelChoice;
   tokensPerSec: number | null;
   lastTokens: number | null;
+  firstTokenMs: number | null;
 };
 
-type ProgressEvent = {
-  status?: string;
-  file?: string;
-  progress?: number;
-  loaded?: number;
-  total?: number;
+type Plan = {
+  tier: "smart" | "fast";
+  label: string;
+  localDir: string;
+  repo: string;
+  dtype: string;
+  device: "webgpu" | "wasm";
+  threads: number;
 };
+
+const CHOICE_KEY = "shadow-model-choice";
+const FIRST_TOKEN_MS = 25_000;
+const STALL_MS = 20_000;
+const LOAD_STALL_MS = 120_000;
 
 const listeners = new Set<(status: ModelStatus) => void>();
 
+function readChoice(): ModelChoice {
+  try {
+    const value = localStorage.getItem(CHOICE_KEY);
+    return value === "smart" || value === "fast" ? value : "auto";
+  } catch {
+    return "auto";
+  }
+}
+
 let status: ModelStatus = {
   phase: "loading",
-  label: MODEL_DEFAULTS[ACTIVE_MODEL].label,
+  label: "",
   backend: "",
   detail: "Preparing the on-device model",
   progress: null,
+  loadedBytes: null,
+  totalBytes: null,
+  downloading: false,
   error: null,
   fallback: false,
+  tier: null,
+  choice: readChoice(),
   tokensPerSec: null,
   lastTokens: null,
+  firstTokenMs: null,
 };
 
+let worker: Worker | null = null;
+let current: Plan | null = null;
 let loadPromise: Promise<void> | null = null;
-let generator: TextGenerationPipeline | null = null;
-let activeDevice: ModelDevice | null = null;
-let stopNow: InterruptableStoppingCriteria | null = null;
+let busy = false;
+let genSeq = 0;
+let activeGen: { id: number; cancel: () => void } | null = null;
 
 function emit(patch: Partial<ModelStatus>) {
   status = { ...status, ...patch };
   for (const listener of listeners) listener(status);
+  syncWakeLock();
 }
 
 export function getModelStatus(): ModelStatus {
@@ -74,316 +89,481 @@ export function subscribeModel(listener: (next: ModelStatus) => void): () => voi
   return () => listeners.delete(listener);
 }
 
+/* ---------- wake lock while downloading ---------- */
+type Sentinel = { release: () => Promise<void>; released?: boolean };
+let wakeLock: Sentinel | null = null;
+let wakePending = false;
+function syncWakeLock() {
+  const want = status.phase === "loading" && document.visibilityState === "visible";
+  const nav = navigator as Navigator & { wakeLock?: { request: (type: "screen") => Promise<Sentinel> } };
+  if (want && !wakeLock && !wakePending && nav.wakeLock) {
+    wakePending = true;
+    nav.wakeLock
+      .request("screen")
+      .then((lock) => {
+        wakeLock = lock;
+        if (status.phase !== "loading") void releaseWake();
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        wakePending = false;
+      });
+  } else if (!want && wakeLock) {
+    void releaseWake();
+  }
+}
+async function releaseWake() {
+  const lock = wakeLock;
+  wakeLock = null;
+  try {
+    await lock?.release();
+  } catch {
+    /* already released */
+  }
+}
+if (typeof document !== "undefined") {
+  document.addEventListener("visibilitychange", () => {
+    if (wakeLock?.released) wakeLock = null;
+    syncWakeLock();
+  });
+}
+
+/* ---------- device checks ---------- */
+function asset(path: string): string {
+  return `${import.meta.env.BASE_URL}${path.replace(/^\//, "")}`;
+}
+
+function isMobile(): boolean {
+  return /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+}
+
+function defaultThreads(): number {
+  if (!globalThis.crossOriginIsolated) return 1;
+  const cores = navigator.hardwareConcurrency || 1;
+  return Math.max(1, Math.min(isMobile() ? 2 : 4, cores));
+}
+
+async function webgpuF16(): Promise<boolean> {
+  const gpu = (navigator as Navigator & { gpu?: { requestAdapter: () => Promise<{ features: Set<string> } | null> } }).gpu;
+  if (!gpu || sessionStorage.getItem("shadow-skip-webgpu") === "1") return false;
+  try {
+    const adapter = await gpu.requestAdapter();
+    return adapter != null && adapter.features.has("shader-f16");
+  } catch {
+    return false;
+  }
+}
+
+async function hasLocal(dir: string): Promise<boolean> {
+  try {
+    const response = await fetch(asset(`models/${dir}/config.json`), { cache: "no-store" });
+    if (!response.ok) return false;
+    const type = response.headers.get("content-type") ?? "";
+    return !type.includes("text/html");
+  } catch {
+    return false;
+  }
+}
+
+function fastPlan(): Plan {
+  return {
+    tier: "fast",
+    label: "SmolLM2-135M (Fast)",
+    localDir: "fallback",
+    repo: REMOTE_REPOS.fallback,
+    dtype: "int8",
+    device: "wasm",
+    threads: defaultThreads(),
+  };
+}
+
+async function plans(choice: ModelChoice): Promise<Plan[]> {
+  const fast = fastPlan();
+  if (choice === "fast") return [fast];
+  const gpu = await webgpuF16();
+  const smartGpu: Plan = {
+    tier: "smart",
+    label: "Qwen2.5-0.5B (Smart)",
+    localDir: "base",
+    repo: REMOTE_REPOS.base,
+    dtype: "q4f16",
+    device: "webgpu",
+    threads: defaultThreads(),
+  };
+  if (gpu) return [smartGpu, fast];
+  if (choice === "smart") {
+    // No usable GPU: the Smart model on CPU is a 512 MB download and slower, but works.
+    return [{ ...smartGpu, label: "Qwen2.5-0.5B (Smart, CPU)", dtype: "int8", device: "wasm" }, fast];
+  }
+  return [fast];
+}
+
+/* ---------- worker plumbing ---------- */
+type WorkerMsg =
+  | { type: "progress"; loaded: number; total: number; file?: string }
+  | { type: "warming" }
+  | { type: "ready" }
+  | { type: "net"; url: string }
+  | { type: "chunk"; id: number; chunk: string }
+  | { type: "token"; id: number; tokens: number; ms: number }
+  | { type: "done"; id: number; text: string; tokens: number; ms: number }
+  | { type: "error"; stage: "load" | "generate"; id?: number; message: string };
+
+const workerListeners = new Set<(msg: WorkerMsg) => void>();
+
+function killWorker() {
+  worker?.terminate();
+  worker = null;
+  current = null;
+}
+
+function spawnWorker(): Worker {
+  killWorker();
+  const next = new Worker(new URL("./llm.worker.ts", import.meta.url), { type: "module" });
+  next.onmessage = (event: MessageEvent<WorkerMsg>) => {
+    const msg = event.data;
+    if (msg.type === "net") {
+      window.shadowNet?.noteModelDownload?.(msg.url);
+      return;
+    }
+    for (const listener of workerListeners) listener(msg);
+  };
+  next.onerror = (event) => {
+    event.preventDefault();
+    for (const listener of workerListeners) listener({ type: "error", stage: "load", message: event.message || "The model worker crashed." });
+  };
+  worker = next;
+  return next;
+}
+
+async function loadPlan(plan: Plan, warmup = true): Promise<void> {
+  const local = await hasLocal(plan.localDir);
+  const remote = !local && pagesLoadsFromHuggingFace();
+  const stem = `${location.origin}${asset("ort/ort-wasm-simd-threaded.asyncify")}`;
+  const w = spawnWorker();
+  emit({
+    phase: "loading",
+    label: plan.label,
+    tier: plan.tier,
+    backend: plan.device === "webgpu" ? "WebGPU" : "WASM",
+    detail: remote ? `Downloading ${plan.label}` : `Starting ${plan.label}`,
+    progress: null,
+    loadedBytes: null,
+    totalBytes: null,
+    downloading: remote,
+    error: null,
+  });
+  await new Promise<void>((resolve, reject) => {
+    let stallTimer = 0;
+    const arm = () => {
+      window.clearTimeout(stallTimer);
+      stallTimer = window.setTimeout(() => finish(new Error("Loading stalled.")), LOAD_STALL_MS);
+    };
+    const finish = (error?: Error) => {
+      window.clearTimeout(stallTimer);
+      document.removeEventListener("visibilitychange", onVisible);
+      workerListeners.delete(listener);
+      if (error) reject(error);
+      else resolve();
+    };
+    // Hidden tabs get throttled; do not count that time as a stall.
+    const onVisible = () => {
+      if (document.visibilityState === "visible") arm();
+      else window.clearTimeout(stallTimer);
+    };
+    const listener = (msg: WorkerMsg) => {
+      if (msg.type === "progress") {
+        if (document.visibilityState === "visible") arm();
+        const progress = msg.total > 0 ? Math.min(100, (msg.loaded / msg.total) * 100) : null;
+        emit({
+          loadedBytes: msg.loaded,
+          totalBytes: msg.total,
+          progress,
+          detail: remote ? `Downloading ${plan.label}` : `Loading ${plan.label}`,
+        });
+      } else if (msg.type === "warming") {
+        arm();
+        emit({ detail: "Warming up", progress: 100, downloading: false });
+      } else if (msg.type === "ready") {
+        finish();
+      } else if (msg.type === "error" && msg.stage === "load") {
+        finish(new Error(msg.message));
+      }
+    };
+    workerListeners.add(listener);
+    document.addEventListener("visibilitychange", onVisible);
+    arm();
+    w.postMessage({
+      type: "load",
+      model: local ? plan.localDir : plan.repo,
+      local,
+      localModelPath: asset("models/"),
+      dtype: plan.dtype,
+      device: plan.device,
+      threads: plan.threads,
+      wasmMjs: `${stem}.mjs`,
+      wasmBin: `${stem}.wasm`,
+      warmup,
+    });
+  });
+  current = plan;
+  emit({
+    phase: "ready",
+    label: plan.label,
+    tier: plan.tier,
+    backend: plan.device === "webgpu" ? "WebGPU" : "WASM",
+    detail: plan.device === "webgpu" ? "Running on this device's GPU" : `Running on this device's CPU${plan.threads > 1 ? ` · ${plan.threads} threads` : ""}`,
+    progress: 100,
+    downloading: false,
+    error: null,
+  });
+}
+
+async function runLoad(): Promise<void> {
+  try {
+    await (navigator.storage as StorageManager | undefined)?.persist?.();
+  } catch {
+    /* optional */
+  }
+  const list = await plans(status.choice);
+  let lastError: unknown = null;
+  for (let index = 0; index < list.length; index += 1) {
+    const plan = list[index];
+    if (!plan) continue;
+    try {
+      emit({ fallback: index > 0 });
+      await loadPlan(plan);
+      return;
+    } catch (error) {
+      lastError = error;
+      console.warn(`Shadow: ${plan.label} failed`, error);
+      killWorker();
+      if (plan.device === "webgpu") sessionStorage.setItem("shadow-skip-webgpu", "1");
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error("The model failed to load.");
+}
+
+function friendlyLoadError(message: string): string {
+  if (/not found locally|Could not locate file|404|Failed to fetch|NetworkError|network/i.test(message)) {
+    return "The model could not be downloaded. Check your connection and tap Retry. Files already downloaded are kept.";
+  }
+  if (/quota|storage/i.test(message)) return "This phone is out of storage for the model. Free some space and tap Retry.";
+  return message;
+}
+
 export function startModel(): Promise<void> {
   if (!loadPromise) {
     loadPromise = runLoad().catch((error: unknown) => {
       const message = error instanceof Error ? error.message : "The model failed to load.";
-      emit({ phase: "error", error: friendlyLoadError(message), detail: "The model did not load", progress: null });
+      emit({ phase: "error", error: friendlyLoadError(message), detail: "The model did not load", progress: null, downloading: false });
     });
   }
   return loadPromise;
 }
 
 export function retryModel(): void {
-  if (status.phase === "loading") return;
+  if (status.phase === "loading" && loadPromise) return;
   loadPromise = null;
-  void disposeGenerator().finally(() => startModel());
+  killWorker();
+  void startModel();
+}
+
+export function setModelChoice(choice: ModelChoice): void {
+  try {
+    localStorage.setItem(CHOICE_KEY, choice);
+  } catch {
+    /* private mode */
+  }
+  sessionStorage.removeItem("shadow-skip-webgpu");
+  activeGen?.cancel();
+  emit({ choice });
+  loadPromise = null;
+  killWorker();
+  void startModel();
 }
 
 export function cancelGeneration(): void {
-  stopNow?.interrupt();
+  activeGen?.cancel();
 }
 
-async function disposeGenerator(): Promise<void> {
-  const current = generator;
-  generator = null;
-  activeDevice = null;
-  if (!current) return;
-  try {
-    await current.dispose();
-  } catch {
-    /* already released */
+/* ---------- prompt ---------- */
+const MAX_TURNS = 6;
+const FAST_PROMPT = "You are Shadow, a friendly and helpful assistant. Answer clearly, correctly and briefly.";
+
+export function messageForModel(message: ChatMessage): string {
+  const file = message.attachment;
+  if (file?.kind === "image") {
+    return `${message.content}\n\n(The user attached a picture named "${file.name}". You cannot see pictures, so say that briefly and offer to help if they describe it.)`;
   }
-}
-
-function asset(path: string): string {
-  return `${import.meta.env.BASE_URL}${path.replace(/^\//, "")}`;
-}
-
-function configureRuntime(_device: ModelDevice, remote: boolean): void {
-  env.allowRemoteModels = remote;
-  env.allowLocalModels = true;
-  env.localModelPath = asset("models/");
-  env.useBrowserCache = remote;
-  env.useFS = false;
-  env.useFSCache = false;
-  env.useWasmCache = false;
-
-  const wasm = env.backends.onnx.wasm;
-  if (!wasm) return;
-  const threads = globalThis.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 1) : 1;
-  wasm.numThreads = threads;
-  wasm.proxy = false;
-  // onnxruntime-web 1.31 dropped WebGPU from the "jsep" build (no webgpuInit). The asyncify build serves both WebGPU and WASM.
-  const build = "asyncify";
-  const stem = `${location.origin}${asset(`ort/ort-wasm-simd-threaded.${build}`)}`;
-  wasm.wasmPaths = {
-    mjs: `${stem}.mjs`,
-    wasm: `${stem}.wasm`,
-  };
-}
-
-/**
- * Phones are the demo device and WebGPU on them is the least predictable path (driver bugs,
- * f16 gaps, memory limits). They load the small WASM model unless the URL has ?webgpu=1.
- */
-function preferWasm(): boolean {
-  const params = new URLSearchParams(location.search);
-  if (params.get("webgpu") === "1") return false;
-  if (params.get("webgpu") === "0") return true;
-  return /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
-}
-
-async function hasWebGPU(needsF16: boolean): Promise<boolean> {
-  if (preferWasm()) return false;
-  if (!("gpu" in navigator) || !navigator.gpu) return false;
-  try {
-    const adapter = await navigator.gpu.requestAdapter();
-    if (adapter == null) return false;
-    // The q4f16 weights need the shader-f16 feature. Without it the first token fails, so use the WASM model instead.
-    return !needsF16 || adapter.features.has("shader-f16");
-  } catch {
-    return false;
-  }
-}
-
-async function resolveSpec(id: ModelId): Promise<ModelSpec> {
-  const fallback = MODEL_DEFAULTS[id];
-  try {
-    const response = await fetch(asset(`models/${id}/shadow.json`), { cache: "no-store" });
-    if (!response.ok) return fallback;
-    const json = (await response.json()) as Partial<ModelSpec>;
-    return {
-      ...fallback,
-      ...json,
-      id,
-      device: json.device === "wasm" || json.device === "webgpu" ? json.device : fallback.device,
-    };
-  } catch {
-    return fallback;
-  }
-}
-
-function onProgress(event: ProgressEvent): void {
-  if (event.status === "progress" && typeof event.progress === "number") {
-    const file = event.file?.split("/").pop() ?? "weights";
-    emit({
-      phase: "loading",
-      progress: Math.max(0, Math.min(100, event.progress)),
-      detail: `Loading ${file}`,
-    });
-  } else if (event.status === "initiate" && event.file) {
-    emit({ detail: `Reading ${event.file.split("/").pop()}` });
-  }
-}
-
-async function hasLocalWeights(id: ModelId): Promise<boolean> {
-  try {
-    const response = await fetch(asset(`models/${id}/config.json`), { cache: "no-store" });
-    return response.ok;
-  } catch {
-    return false;
-  }
-}
-
-async function loadSpec(spec: ModelSpec, device: ModelDevice, remoteId: string | null): Promise<void> {
-  const remote = remoteId != null;
-  configureRuntime(device, remote);
-  await disposeGenerator();
-  const created = await pipeline("text-generation", remote ? remoteId : spec.id, {
-    dtype: spec.dtype as DataType,
-    device,
-    local_files_only: !remote,
-    progress_callback: onProgress,
-  });
-  generator = created;
-  activeDevice = device;
-  const threadNote = device === "wasm" && !globalThis.crossOriginIsolated ? ", one thread" : "";
-  const sourceNote = remote ? " Cached in this browser after the Hugging Face download." : "";
-  emit({
-    phase: "ready",
-    label: spec.label,
-    backend: device === "webgpu" ? "WebGPU" : "WASM",
-    fallback: spec.id === "fallback",
-    detail: `${device === "webgpu" ? "Running on WebGPU" : `Running on WASM${threadNote}`}.${sourceNote}`,
-    progress: 100,
-    error: null,
-  });
-}
-
-async function runLoad(): Promise<void> {
-  emit({
-    phase: "loading",
-    label: MODEL_DEFAULTS[ACTIVE_MODEL].label,
-    backend: "",
-    detail: "Checking this browser",
-    progress: null,
-    error: null,
-    fallback: false,
-  });
-
-  const primary = await resolveSpec(ACTIVE_MODEL);
-  const primaryRemote = (await hasLocalWeights(primary.id)) ? null : remoteIdFor(primary);
-  const skipWebgpu = sessionStorage.getItem("shadow-skip-webgpu") === "1";
-  const webgpu = !skipWebgpu && primary.device === "webgpu" && (await hasWebGPU(primary.dtype.includes("f16")));
-  if (webgpu) {
-    try {
-      emit({
-        label: primary.label,
-        detail: primaryRemote ? "Downloading the model from Hugging Face" : "Starting WebGPU",
-      });
-      await loadSpec(primary, "webgpu", primaryRemote);
-      return;
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "WebGPU failed";
-      console.warn("WebGPU model failed, loading the WASM model instead", message);
-      sessionStorage.setItem("shadow-skip-webgpu", "1");
-      emit({ detail: "WebGPU failed. Loading the smaller WASM model.", fallback: true, progress: null });
-      try {
-        await loadFallback();
-        return;
-      } catch (fallbackError) {
-        console.warn("In-page WASM fallback failed, reloading", fallbackError);
-        location.reload();
-        await new Promise(() => undefined);
-        return;
-      }
-    }
-  } else if (primary.device === "webgpu") {
-    emit({
-      detail: skipWebgpu
-        ? "WebGPU failed earlier in this tab. Loading the smaller WASM model."
-        : preferWasm()
-          ? "Loading the compact model that runs well on phones."
-          : "No usable WebGPU in this browser. Loading the smaller WASM model.",
-      fallback: true,
-      progress: null,
-    });
-  }
-
-  await loadFallback();
-}
-
-async function loadFallback(): Promise<void> {
-  const fallback = await resolveSpec("fallback");
-  const fallbackRemote = (await hasLocalWeights("fallback")) ? null : remoteIdFor(fallback);
-  emit({
-    detail: fallbackRemote ? "Downloading the smaller model from Hugging Face" : status.detail,
-  });
-  await loadSpec(fallback, "wasm", fallbackRemote);
-}
-
-function remoteIdFor(spec: ModelSpec): string | null {
-  if (!pagesLoadsFromHuggingFace()) return null;
-  if (spec.id === "finetuned" && !import.meta.env.VITE_FINETUNED_REPO) return REMOTE_REPOS.base;
-  return REMOTE_REPOS[spec.id];
-}
-
-function friendlyLoadError(message: string): string {
-  if (/not found locally|Could not locate file|404/i.test(message)) {
-    return pagesLoadsFromHuggingFace()
-      ? "The model could not be downloaded from Hugging Face. Reconnect once so Shadow can cache it."
-      : "The model files are not on this site yet. From the project folder run npm run fetch-model, then rebuild.";
-  }
-  return message;
+  if (!file || file.kind !== "text" || !file.text) return message.content;
+  const question = message.content || "Summarise this file in a few sentences.";
+  return `Here is the text of the file "${file.name}":\n\n${file.text}\n\nUsing only that file, answer this: ${question}`;
 }
 
 export function promptMessages(messages: ChatMessage[]): { role: "system" | "user" | "assistant"; content: string }[] {
   const recent: { role: "user" | "assistant"; content: string }[] = [];
   let budget = CONTEXT_CHAR_BUDGET;
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
+  for (let index = messages.length - 1; index >= 0 && recent.length < MAX_TURNS; index -= 1) {
     const message = messages[index];
     if (!message || (message.role !== "user" && message.role !== "assistant")) continue;
-    if (!message.content.trim()) continue;
-    if (message.content.length > budget && recent.length > 0) break;
-    recent.push({ role: message.role, content: message.content });
-    budget -= message.content.length;
+    const content = messageForModel(message).trim();
+    if (!content) continue;
+    if (content.length > budget && recent.length > 0) break;
+    recent.push({ role: message.role, content: content.slice(0, Math.max(budget, 200)) });
+    budget -= content.length;
   }
+  while (recent.length > 0 && recent[recent.length - 1]?.role === "assistant") recent.pop();
+  // A question about a freshly attached file is answered on its own; older turns only distract a small model.
+  const last = messages[messages.length - 1];
+  if (last?.role === "user" && last.attachment?.kind === "text" && recent.length > 1) recent.splice(1);
   recent.reverse();
-  return [{ role: "system", content: PERSONA_PROMPT }, ...recent];
+  // The 135M model drifts into "I can't access your data" replies with the longer persona, so it gets a plain one.
+  const system = current?.tier === "fast" ? FAST_PROMPT : PERSONA_PROMPT;
+  return [{ role: "system", content: system }, ...recent];
+}
+
+/* ---------- generation with watchdog ---------- */
+type GenResult = { text: string; tokens: number; tokensPerSec: number };
+
+class StuckError extends Error {}
+
+function runGeneration(
+  prompt: { role: string; content: string }[],
+  onText: (chunk: string) => void,
+): Promise<GenResult> {
+  const w = worker;
+  if (!w) return Promise.reject(new Error("The model is not ready yet."));
+  const id = ++genSeq;
+  const promptChars = prompt.reduce((sum, item) => sum + item.content.length, 0);
+  // Long prompts (files) take longer to read before the first word.
+  const firstTokenBudget = FIRST_TOKEN_MS + Math.min(60_000, promptChars * 12) * (current?.tier === "smart" && current.device === "wasm" ? 2 : 1);
+  return new Promise<GenResult>((resolve, reject) => {
+    let text = "";
+    let tokens = 0;
+    let firstAt: number | null = null;
+    const started = performance.now();
+    let timer = window.setTimeout(() => fail(new StuckError("no first token")), firstTokenBudget);
+    let cancelled = false;
+    const done = () => {
+      window.clearTimeout(timer);
+      workerListeners.delete(listener);
+      if (activeGen?.id === id) activeGen = null;
+    };
+    const fail = (error: Error) => {
+      done();
+      reject(error);
+    };
+    const finishOk = () => {
+      done();
+      const seconds = Math.max((performance.now() - (firstAt ?? started)) / 1000, 0.001);
+      const tokensPerSec = tokens > 1 ? (tokens - 1) / seconds : tokens / seconds;
+      emit({ tokensPerSec, lastTokens: tokens || null });
+      resolve({ text: text.trim(), tokens, tokensPerSec });
+    };
+    const listener = (msg: WorkerMsg) => {
+      if ("id" in msg && msg.id !== id) return;
+      if (msg.type === "chunk") {
+        text += msg.chunk;
+        onText(msg.chunk);
+      } else if (msg.type === "token") {
+        tokens = msg.tokens;
+        if (firstAt == null) {
+          firstAt = performance.now();
+          emit({ firstTokenMs: Math.round(firstAt - started) });
+        } else if (tokens % 3 === 0) {
+          const seconds = (performance.now() - firstAt) / 1000;
+          if (seconds > 0.2) emit({ tokensPerSec: (tokens - 1) / seconds, lastTokens: tokens });
+        }
+        window.clearTimeout(timer);
+        timer = window.setTimeout(() => {
+          // Mid-reply stall: keep what we have.
+          killWorker();
+          if (text.trim()) finishOk();
+          else fail(new StuckError("stalled"));
+        }, STALL_MS);
+      } else if (msg.type === "done") {
+        finishOk();
+      } else if (msg.type === "error") {
+        if (cancelled) finishOk();
+        else fail(new Error(msg.message));
+      }
+    };
+    workerListeners.add(listener);
+    activeGen = {
+      id,
+      cancel: () => {
+        if (cancelled) return;
+        cancelled = true;
+        w.postMessage({ type: "interrupt" });
+        window.clearTimeout(timer);
+        // If the worker does not stop within 3 s, drop it and reload in the background.
+        timer = window.setTimeout(() => {
+          killWorker();
+          finishOk();
+        }, 3000);
+      },
+    };
+    w.postMessage({ type: "generate", id, messages: prompt, maxNewTokens: MAX_NEW_TOKENS, sample: current?.tier === "smart" });
+  });
+}
+
+async function ensureWorker(): Promise<void> {
+  if (worker && current && status.phase === "ready") return;
+  loadPromise = null;
+  await startModel();
+  if (!worker || status.phase !== "ready") throw new Error(status.error || "The model is not ready yet.");
 }
 
 export async function generateReply(
   messages: ChatMessage[],
   onText: (chunk: string) => void,
-): Promise<{ text: string; tokens: number; tokensPerSec: number }> {
-  if (!generator || !activeDevice) {
-    throw new Error("The model is not ready yet.");
-  }
-  const stopping = new InterruptableStoppingCriteria();
-  stopNow = stopping;
-  const started = performance.now();
-  let tokens = 0;
-  let text = "";
-  const streamer = new TextStreamer(generator.tokenizer, {
-    skip_prompt: true,
-    skip_special_tokens: true,
-    callback_function: (chunk: string) => {
-      if (!chunk) return;
-      text += chunk;
-      onText(chunk);
-    },
-    token_callback_function: (batch: bigint[]) => {
-      tokens += batch.length;
-      const seconds = (performance.now() - started) / 1000;
-      if (tokens > 0 && seconds > 0.25 && tokens % 4 === 0) {
-        emit({ tokensPerSec: tokens / seconds, lastTokens: tokens });
-      }
-    },
-  });
-
+  onReset?: () => void,
+): Promise<GenResult> {
+  if (busy) throw new Error("Shadow is still answering.");
+  busy = true;
   try {
-    const output = await generator(promptMessages(messages), {
-      max_new_tokens: MAX_NEW_TOKENS,
-      do_sample: false,
-      repetition_penalty: 1.05,
-      streamer,
-      stopping_criteria: stopping,
-    });
-    if (!text.trim()) text = textFromOutput(output);
-  } catch (error) {
-    if (activeDevice === "webgpu") {
-      // The GPU path died mid-reply. Switch to WASM in this page so the passphrase stays unlocked.
-      sessionStorage.setItem("shadow-skip-webgpu", "1");
-      emit({ phase: "loading", detail: "WebGPU failed. Switching to the smaller WASM model.", fallback: true, progress: null });
-      try {
-        await loadFallback();
-      } catch (fallbackError) {
-        emit({ phase: "error", error: fallbackError instanceof Error ? fallbackError.message : "The model failed to load.", progress: null });
-        throw fallbackError;
+    await ensureWorker();
+    const prompt = promptMessages(messages);
+    try {
+      return await runGeneration(prompt, onText);
+    } catch (error) {
+      const plan = current;
+      if (!plan) throw error;
+      const stuck = error instanceof StuckError;
+      console.warn("Shadow: reply failed, recovering", error);
+      killWorker();
+      let next: Plan;
+      if (plan.device === "webgpu") {
+        sessionStorage.setItem("shadow-skip-webgpu", "1");
+        next = fastPlan();
+      } else if (stuck && plan.threads > 1) {
+        next = { ...plan, threads: 1 };
+      } else if (plan.tier === "smart") {
+        next = fastPlan();
+      } else {
+        next = { ...plan, threads: 1 };
       }
-      throw new Error("WebGPU failed on this device, so Shadow switched to the smaller model. Send your message again.");
+      emit({ phase: "loading", detail: stuck ? "Shadow got stuck. Restarting the model…" : "Restarting the model…", fallback: next.tier !== plan.tier });
+      try {
+        await loadPlan(next, false);
+        loadPromise = Promise.resolve();
+      } catch (reloadError) {
+        loadPromise = null;
+        emit({ phase: "error", error: "The model stopped working. Tap Retry.", progress: null });
+        throw reloadError;
+      }
+      onReset?.();
+      try {
+        return await runGeneration(prompt, onText);
+      } catch (second) {
+        killWorker();
+        loadPromise = null;
+        emit({ phase: "error", error: "Shadow could not answer on this device. Tap Retry or switch to Fast in settings.", progress: null });
+        throw second instanceof StuckError ? new Error("Shadow took too long to answer.") : second;
+      }
     }
-    throw error;
   } finally {
-    if (stopNow === stopping) stopNow = null;
+    busy = false;
   }
-
-  const seconds = Math.max((performance.now() - started) / 1000, 0.001);
-  const tokensPerSec = tokens > 0 ? tokens / seconds : text.length / 4 / seconds;
-  emit({ tokensPerSec, lastTokens: tokens || null });
-  return { text: text.trim(), tokens, tokensPerSec };
-}
-
-function textFromOutput(output: unknown): string {
-  const first = Array.isArray(output) ? output[0] : null;
-  if (!first || typeof first !== "object" || !("generated_text" in first)) return "";
-  const generated = (first as { generated_text?: unknown }).generated_text;
-  if (typeof generated === "string") return generated;
-  if (!Array.isArray(generated)) return "";
-  for (let index = generated.length - 1; index >= 0; index -= 1) {
-    const message = generated[index] as { role?: string; content?: unknown };
-    if (message?.role === "assistant" && typeof message.content === "string") return message.content;
-  }
-  return "";
 }

@@ -6,6 +6,7 @@ declare global {
       getState: () => NetState;
       subscribe: (fn: (state: NetState) => void) => () => void;
       leakTest: () => Promise<LeakProbe[]>;
+      noteModelDownload?: (url: string) => void;
     };
   }
 }

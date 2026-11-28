@@ -4,6 +4,17 @@ export type ChatMessage = {
   id: string;
   role: Role;
   content: string;
+  attachment?: Attachment;
+};
+
+export type Attachment = {
+  name: string;
+  kind: "text" | "image" | "unsupported";
+  /** Text read on this device, already cut to fit the model's context. */
+  text?: string;
+  truncated?: boolean;
+  /** Small data: URL preview for images. */
+  thumb?: string;
 };
 
 export type ChatMeta = {
