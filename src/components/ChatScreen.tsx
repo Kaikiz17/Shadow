@@ -163,6 +163,11 @@ export function ChatScreen(props: Props) {
                 {props.model.tokensPerSec == null ? "" : ` · ${props.model.tokensPerSec.toFixed(1)} tok/s`}
                 {props.model.firstTokenMs == null ? "" : ` · first word ${(props.model.firstTokenMs / 1000).toFixed(1)}s`}
               </p>
+              {props.model.upgrade ? (
+                <p className="text-xs text-faint tabular-nums" data-testid="upgrade-progress">
+                  Getting Smart ready: {Math.round(props.model.upgrade.loaded / 1e6)} of {Math.round(props.model.upgrade.total / 1e6)} MB · keep this screen open
+                </p>
+              ) : null}
             </div>
             {props.active ? (
               <label className="flex items-center gap-2 text-sm text-muted">

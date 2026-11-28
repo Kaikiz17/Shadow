@@ -96,12 +96,11 @@ export function SettingsDialog({
                   {model.tokensPerSec != null ? ` · ${model.tokensPerSec.toFixed(1)} tok/s on the last reply` : ""}
                 </p>
                 <p className="text-muted">{model.detail}</p>
-                <div className="mt-3 grid grid-cols-3 gap-2" role="radiogroup" aria-label="Model">
+                <div className="mt-3 grid grid-cols-2 gap-2" role="radiogroup" aria-label="Model">
                   {(
                     [
-                      ["auto", "Auto", "Smart when this device can run it"],
-                      ["smart", "Smart", "Qwen2.5-0.5B, better answers"],
-                      ["fast", "Fast", "SmolLM2-135M, quickest"],
+                      ["smart", "Smart (default)", "Qwen3-0.6B when this device runs it well"],
+                      ["fast", "Lite (fastest, less smart)", "SmolLM2-135M"],
                     ] as const
                   ).map(([id, name, hint]) => (
                     <button
@@ -118,12 +117,12 @@ export function SettingsDialog({
                     </button>
                   ))}
                 </div>
-                {model.choice === "smart" && model.tier === "smart" && model.backend === "WASM" ? (
-                  <p className="mt-2 text-xs text-faint">No fast GPU here, so Smart runs on the CPU: a bigger download and slower replies.</p>
+                {model.upgrade ? (
+                  <p className="mt-2 text-xs text-faint" data-testid="upgrade-line">
+                    Downloading {model.upgrade.label} in the background: {Math.round(model.upgrade.loaded / 1e6)} of {Math.round(model.upgrade.total / 1e6)} MB. Lite answers meanwhile.
+                  </p>
                 ) : null}
-                {model.choice !== "fast" && model.tier === "fast" && model.fallback ? (
-                  <p className="mt-2 text-xs text-faint">Smart did not run on this device, so Shadow switched to Fast.</p>
-                ) : null}
+                {model.note ? <p className="mt-2 text-xs text-faint" data-testid="model-note">{model.note}</p> : null}
               </section>
               <section>
                 <h2 className="font-medium text-paper">Install</h2>

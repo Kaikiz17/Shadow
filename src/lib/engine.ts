@@ -2,7 +2,7 @@ import { CONTEXT_CHAR_BUDGET, MAX_NEW_TOKENS, REMOTE_REPOS, pagesLoadsFromHuggin
 import { PERSONA_PROMPT } from "../persona";
 import type { ChatMessage } from "../types";
 
-export type ModelChoice = "auto" | "smart" | "fast";
+export type ModelChoice = "smart" | "fast";
 
 export type ModelStatus = {
   phase: "loading" | "ready" | "error";
@@ -20,6 +20,9 @@ export type ModelStatus = {
   tokensPerSec: number | null;
   lastTokens: number | null;
   firstTokenMs: number | null;
+  /** Smart model downloading in the background while Lite answers. */
+  upgrade: { label: string; loaded: number; total: number } | null;
+  note: string | null;
 };
 
 type Plan = {
@@ -30,6 +33,7 @@ type Plan = {
   dtype: string;
   device: "webgpu" | "wasm";
   threads: number;
+  bytes: number;
 };
 
 const CHOICE_KEY = "shadow-model-choice";
@@ -42,9 +46,9 @@ const listeners = new Set<(status: ModelStatus) => void>();
 function readChoice(): ModelChoice {
   try {
     const value = localStorage.getItem(CHOICE_KEY);
-    return value === "smart" || value === "fast" ? value : "auto";
+    return value === "fast" ? "fast" : "smart";
   } catch {
-    return "auto";
+    return "smart";
   }
 }
 
@@ -64,6 +68,8 @@ let status: ModelStatus = {
   tokensPerSec: null,
   lastTokens: null,
   firstTokenMs: null,
+  upgrade: null,
+  note: null,
 };
 
 let worker: Worker | null = null;
@@ -94,7 +100,7 @@ type Sentinel = { release: () => Promise<void>; released?: boolean };
 let wakeLock: Sentinel | null = null;
 let wakePending = false;
 function syncWakeLock() {
-  const want = status.phase === "loading" && document.visibilityState === "visible";
+  const want = (status.phase === "loading" || status.upgrade != null) && document.visibilityState === "visible";
   const nav = navigator as Navigator & { wakeLock?: { request: (type: "screen") => Promise<Sentinel> } };
   if (want && !wakeLock && !wakePending && nav.wakeLock) {
     wakePending = true;
@@ -102,7 +108,7 @@ function syncWakeLock() {
       .request("screen")
       .then((lock) => {
         wakeLock = lock;
-        if (status.phase !== "loading") void releaseWake();
+        if (status.phase !== "loading" && !status.upgrade) void releaseWake();
       })
       .catch(() => undefined)
       .finally(() => {
@@ -140,7 +146,8 @@ function isMobile(): boolean {
 function defaultThreads(): number {
   if (!globalThis.crossOriginIsolated) return 1;
   const cores = navigator.hardwareConcurrency || 1;
-  return Math.max(1, Math.min(isMobile() ? 2 : 4, cores));
+  // Phones: 4 threads only on 8-core chips (enough big cores); otherwise 2. The watchdog drops to 1 if a reply stalls.
+  return Math.max(1, Math.min(isMobile() ? (cores >= 8 ? 4 : 2) : 4, cores));
 }
 
 async function webgpuF16(): Promise<boolean> {
@@ -168,48 +175,44 @@ async function hasLocal(dir: string): Promise<boolean> {
 function fastPlan(): Plan {
   return {
     tier: "fast",
-    label: "SmolLM2-135M (Fast)",
+    label: "SmolLM2-135M (Lite)",
     localDir: "fallback",
     repo: REMOTE_REPOS.fallback,
     dtype: "int8",
     device: "wasm",
     threads: defaultThreads(),
+    bytes: 137_000_000,
   };
 }
 
-async function plans(choice: ModelChoice): Promise<Plan[]> {
-  const fast = fastPlan();
-  if (choice === "fast") return [fast];
-  const gpu = await webgpuF16();
-  const smartGpu: Plan = {
-    tier: "smart",
-    label: "Qwen2.5-0.5B (Smart)",
-    localDir: "base",
-    repo: REMOTE_REPOS.base,
-    dtype: "q4f16",
-    device: "webgpu",
-    threads: defaultThreads(),
-  };
-  if (gpu) return [smartGpu, fast];
-  if (choice === "smart") {
-    // No usable GPU: the Smart model on CPU is a 512 MB download and slower, but works.
-    return [{ ...smartGpu, label: "Qwen2.5-0.5B (Smart, CPU)", dtype: "int8", device: "wasm" }, fast];
-  }
-  return [fast];
+/**
+ * Smart = Qwen3-0.6B in non-thinking mode. It won a 10-prompt eval against Qwen2.5-0.5B,
+ * SmolLM2-360M, Granite-4.0-350M and SmolLM2-135M (2026-11-28).
+ */
+function smartPlan(gpu: boolean): Plan {
+  return gpu
+    ? { tier: "smart", label: "Qwen3-0.6B (Smart)", localDir: "smart", repo: SMART_REPO, dtype: "q4f16", device: "webgpu", threads: defaultThreads(), bytes: 571_000_000 }
+    : { tier: "smart", label: "Qwen3-0.6B (Smart)", localDir: "smart", repo: SMART_REPO, dtype: "int8", device: "wasm", threads: defaultThreads(), bytes: 619_000_000 };
 }
+
+const SMART_REPO = "onnx-community/Qwen3-0.6B-ONNX";
+/** Smart on CPU runs about 5x slower than Lite. Below this Lite speed, Smart would crawl. */
+const LITE_TPS_FOR_SMART_CPU = 16;
+const MIN_SMART_TPS = 3;
 
 /* ---------- worker plumbing ---------- */
 type WorkerMsg =
   | { type: "progress"; loaded: number; total: number; file?: string }
   | { type: "warming" }
-  | { type: "ready" }
+  | { type: "ready"; warmTps: number | null }
   | { type: "net"; url: string }
   | { type: "chunk"; id: number; chunk: string }
   | { type: "token"; id: number; tokens: number; ms: number }
   | { type: "done"; id: number; text: string; tokens: number; ms: number }
   | { type: "error"; stage: "load" | "generate"; id?: number; message: string };
 
-const workerListeners = new Set<(msg: WorkerMsg) => void>();
+type Bus = Set<(msg: WorkerMsg) => void>;
+const workerListeners: Bus = new Set();
 
 function killWorker() {
   worker?.terminate();
@@ -217,8 +220,7 @@ function killWorker() {
   current = null;
 }
 
-function spawnWorker(): Worker {
-  killWorker();
+function makeWorker(bus: Bus): Worker {
   const next = new Worker(new URL("./llm.worker.ts", import.meta.url), { type: "module" });
   next.onmessage = (event: MessageEvent<WorkerMsg>) => {
     const msg = event.data;
@@ -226,45 +228,38 @@ function spawnWorker(): Worker {
       window.shadowNet?.noteModelDownload?.(msg.url);
       return;
     }
-    for (const listener of workerListeners) listener(msg);
+    for (const listener of bus) listener(msg);
   };
   next.onerror = (event) => {
     event.preventDefault();
-    for (const listener of workerListeners) listener({ type: "error", stage: "load", message: event.message || "The model worker crashed." });
+    for (const listener of bus) listener({ type: "error", stage: "load", message: event.message || "The model worker crashed." });
   };
-  worker = next;
   return next;
 }
 
-async function loadPlan(plan: Plan, warmup = true): Promise<void> {
-  const local = await hasLocal(plan.localDir);
-  const remote = !local && pagesLoadsFromHuggingFace();
+/** Loads a plan on a worker and resolves with the warm-up speed (tokens per second). */
+function loadOnWorker(
+  w: Worker,
+  bus: Bus,
+  plan: Plan,
+  local: boolean,
+  warmup: boolean,
+  onProgress: (loaded: number, total: number) => void,
+  onWarm: () => void,
+): Promise<number | null> {
   const stem = `${location.origin}${asset("ort/ort-wasm-simd-threaded.asyncify")}`;
-  const w = spawnWorker();
-  emit({
-    phase: "loading",
-    label: plan.label,
-    tier: plan.tier,
-    backend: plan.device === "webgpu" ? "WebGPU" : "WASM",
-    detail: remote ? `Downloading ${plan.label}` : `Starting ${plan.label}`,
-    progress: null,
-    loadedBytes: null,
-    totalBytes: null,
-    downloading: remote,
-    error: null,
-  });
-  await new Promise<void>((resolve, reject) => {
+  return new Promise<number | null>((resolve, reject) => {
     let stallTimer = 0;
     const arm = () => {
       window.clearTimeout(stallTimer);
       stallTimer = window.setTimeout(() => finish(new Error("Loading stalled.")), LOAD_STALL_MS);
     };
-    const finish = (error?: Error) => {
+    const finish = (error: Error | null, tps: number | null = null) => {
       window.clearTimeout(stallTimer);
       document.removeEventListener("visibilitychange", onVisible);
-      workerListeners.delete(listener);
+      bus.delete(listener);
       if (error) reject(error);
-      else resolve();
+      else resolve(tps);
     };
     // Hidden tabs get throttled; do not count that time as a stall.
     const onVisible = () => {
@@ -274,23 +269,17 @@ async function loadPlan(plan: Plan, warmup = true): Promise<void> {
     const listener = (msg: WorkerMsg) => {
       if (msg.type === "progress") {
         if (document.visibilityState === "visible") arm();
-        const progress = msg.total > 0 ? Math.min(100, (msg.loaded / msg.total) * 100) : null;
-        emit({
-          loadedBytes: msg.loaded,
-          totalBytes: msg.total,
-          progress,
-          detail: remote ? `Downloading ${plan.label}` : `Loading ${plan.label}`,
-        });
+        onProgress(msg.loaded, msg.total);
       } else if (msg.type === "warming") {
         arm();
-        emit({ detail: "Warming up", progress: 100, downloading: false });
+        onWarm();
       } else if (msg.type === "ready") {
-        finish();
+        finish(null, msg.warmTps);
       } else if (msg.type === "error" && msg.stage === "load") {
         finish(new Error(msg.message));
       }
     };
-    workerListeners.add(listener);
+    bus.add(listener);
     document.addEventListener("visibilitychange", onVisible);
     arm();
     w.postMessage({
@@ -306,42 +295,230 @@ async function loadPlan(plan: Plan, warmup = true): Promise<void> {
       warmup,
     });
   });
+}
+
+function readyDetail(plan: Plan): string {
+  return plan.device === "webgpu" ? "Running on this device's GPU" : `Running on this device's CPU${plan.threads > 1 ? ` · ${plan.threads} threads` : ""}`;
+}
+
+async function loadPlan(plan: Plan, warmup = true): Promise<number | null> {
+  const local = await hasLocal(plan.localDir);
+  const remote = !local && pagesLoadsFromHuggingFace();
+  killWorker();
+  const w = makeWorker(workerListeners);
+  worker = w;
+  emit({
+    phase: "loading",
+    label: plan.label,
+    tier: plan.tier,
+    backend: plan.device === "webgpu" ? "WebGPU" : "WASM",
+    detail: remote ? `Downloading ${plan.label}` : `Starting ${plan.label}`,
+    progress: null,
+    loadedBytes: null,
+    totalBytes: null,
+    downloading: remote,
+    error: null,
+  });
+  const tps = await loadOnWorker(
+    w,
+    workerListeners,
+    plan,
+    local,
+    warmup,
+    (loaded, total) =>
+      emit({
+        loadedBytes: loaded,
+        totalBytes: total,
+        progress: total > 0 ? Math.min(100, (loaded / total) * 100) : null,
+        detail: remote ? `Downloading ${plan.label}` : `Loading ${plan.label}`,
+      }),
+    () => emit({ detail: "Warming up", progress: 100, downloading: false }),
+  );
   current = plan;
   emit({
     phase: "ready",
     label: plan.label,
     tier: plan.tier,
     backend: plan.device === "webgpu" ? "WebGPU" : "WASM",
-    detail: plan.device === "webgpu" ? "Running on this device's GPU" : `Running on this device's CPU${plan.threads > 1 ? ` · ${plan.threads} threads` : ""}`,
+    detail: readyDetail(plan),
     progress: 100,
     downloading: false,
     error: null,
+  });
+  return tps;
+}
+
+/** Test hooks for the automated test suite; inert unless localStorage "shadow-debug" is set. */
+function debugFlags(): { liteTps?: number; failSmart?: boolean; stallOnce?: boolean } {
+  try {
+    return JSON.parse(localStorage.getItem("shadow-debug") || "{}");
+  } catch {
+    return {};
+  }
+}
+
+function clearDebugFlag(name: "stallOnce") {
+  try {
+    const flags = debugFlags();
+    delete flags[name];
+    localStorage.setItem("shadow-debug", JSON.stringify(flags));
+  } catch {
+    /* ignore */
+  }
+}
+
+/* ---------- storage ---------- */
+async function freeBytes(): Promise<number | null> {
+  try {
+    const estimate = await navigator.storage?.estimate?.();
+    if (!estimate || estimate.quota == null) return null;
+    return estimate.quota - (estimate.usage ?? 0);
+  } catch {
+    return null;
+  }
+}
+
+async function isCached(plan: Plan): Promise<boolean> {
+  try {
+    const cache = await caches.open("transformers-cache");
+    const keys = await cache.keys();
+    return keys.some((key) => key.url.includes(plan.repo) && key.url.includes(".onnx"));
+  } catch {
+    return false;
+  }
+}
+
+/* ---------- background upgrade to Smart ---------- */
+let upgradeWorker: Worker | null = null;
+let upgradeSeq = 0;
+
+function cancelUpgrade() {
+  upgradeSeq += 1;
+  upgradeWorker?.terminate();
+  upgradeWorker = null;
+  if (status.upgrade) emit({ upgrade: null });
+}
+
+async function upgradeToSmart(target: Plan): Promise<void> {
+  let plan = target;
+  const seq = ++upgradeSeq;
+  const local = await hasLocal(plan.localDir);
+  const cached = local || (await isCached(plan));
+  if (!cached) {
+    const free = await freeBytes();
+    if (free != null && free < plan.bytes * 1.15) {
+      emit({ note: `Smart needs about ${Math.round(plan.bytes / 1e6)} MB of storage and this browser only allows ${Math.max(0, Math.round(free / 1e6))} MB, so Shadow stays on Lite.` });
+      return;
+    }
+  }
+  const bus: Bus = new Set();
+  const w = makeWorker(bus);
+  upgradeWorker = w;
+  if (debugFlags().failSmart) plan = { ...plan, repo: "onnx-community/does-not-exist-shadow-test" };
+  emit({ upgrade: { label: plan.label, loaded: 0, total: plan.bytes } });
+  let tps: number | null;
+  try {
+    tps = await loadOnWorker(
+      w,
+      bus,
+      plan,
+      local,
+      true,
+      (loaded, total) => {
+        if (seq === upgradeSeq) emit({ upgrade: { label: plan.label, loaded, total: Math.max(total, loaded) } });
+      },
+      () => undefined,
+    );
+  } catch (error) {
+    if (seq !== upgradeSeq) return;
+    console.warn("Shadow: Smart did not load, staying on Lite", error);
+    w.terminate();
+    upgradeWorker = null;
+    if (plan.device === "webgpu") sessionStorage.setItem("shadow-skip-webgpu", "1");
+    emit({ upgrade: null, note: "Smart did not load on this device, so Shadow is using Lite." });
+    return;
+  }
+  if (seq !== upgradeSeq) {
+    w.terminate();
+    return;
+  }
+  if (tps != null && tps < MIN_SMART_TPS) {
+    w.terminate();
+    upgradeWorker = null;
+    emit({ upgrade: null, note: `Smart ran at ${tps.toFixed(1)} words a second here, too slow to chat, so Shadow is using Lite.` });
+    return;
+  }
+  // Swap once no reply is running.
+  while (busy) await new Promise((resolve) => setTimeout(resolve, 300));
+  if (seq !== upgradeSeq) {
+    w.terminate();
+    return;
+  }
+  worker?.terminate();
+  worker = w;
+  upgradeWorker = null;
+  // Route the new worker's messages to the shared bus used by replies.
+  w.onmessage = (event: MessageEvent<WorkerMsg>) => {
+    const msg = event.data;
+    if (msg.type === "net") return;
+    for (const listener of workerListeners) listener(msg);
+  };
+  current = plan;
+  emit({
+    phase: "ready",
+    label: plan.label,
+    tier: plan.tier,
+    backend: plan.device === "webgpu" ? "WebGPU" : "WASM",
+    detail: readyDetail(plan),
+    upgrade: null,
+    note: null,
+    fallback: false,
+    tokensPerSec: null,
+    firstTokenMs: null,
   });
 }
 
 async function runLoad(): Promise<void> {
   try {
-    await (navigator.storage as StorageManager | undefined)?.persist?.();
+    await navigator.storage?.persist?.();
   } catch {
     /* optional */
   }
-  const list = await plans(status.choice);
-  let lastError: unknown = null;
-  for (let index = 0; index < list.length; index += 1) {
-    const plan = list[index];
-    if (!plan) continue;
+  cancelUpgrade();
+  emit({ note: null });
+  const choice = status.choice;
+  const gpu = choice === "smart" && (await webgpuF16());
+  const smart = smartPlan(gpu);
+  // If Smart is already downloaded and the GPU path is available, start it directly.
+  if (choice === "smart" && gpu && (await isCached(smart))) {
     try {
-      emit({ fallback: index > 0 });
-      await loadPlan(plan);
+      await loadPlan(smart);
       return;
     } catch (error) {
-      lastError = error;
-      console.warn(`Shadow: ${plan.label} failed`, error);
+      console.warn("Shadow: cached Smart failed, using Lite", error);
       killWorker();
-      if (plan.device === "webgpu") sessionStorage.setItem("shadow-skip-webgpu", "1");
+      sessionStorage.setItem("shadow-skip-webgpu", "1");
     }
   }
-  throw lastError instanceof Error ? lastError : new Error("The model failed to load.");
+  // Lite first: small, quick, and it measures how fast this device is.
+  const lite = fastPlan();
+  let liteTps: number | null = null;
+  try {
+    liteTps = await loadPlan(lite);
+  } catch (error) {
+    killWorker();
+    if (lite.threads > 1) liteTps = await loadPlan({ ...lite, threads: 1 });
+    else throw error;
+  }
+  if (choice !== "smart") return;
+  const forced = Number(debugFlags().liteTps || 0);
+  if (forced > 0) liteTps = forced;
+  if (!gpu && (liteTps == null || liteTps < LITE_TPS_FOR_SMART_CPU)) {
+    const estimate = liteTps == null ? "" : ` (about ${Math.max(0.1, liteTps * 0.19).toFixed(1)} words a second)`;
+    emit({ note: `This device has no fast GPU, and Smart would be too slow on its CPU${estimate}. Shadow uses Lite here.` });
+    return;
+  }
+  void upgradeToSmart(smart);
 }
 
 function friendlyLoadError(message: string): string {
@@ -365,6 +542,7 @@ export function startModel(): Promise<void> {
 export function retryModel(): void {
   if (status.phase === "loading" && loadPromise) return;
   loadPromise = null;
+  cancelUpgrade();
   killWorker();
   void startModel();
 }
@@ -379,6 +557,7 @@ export function setModelChoice(choice: ModelChoice): void {
   activeGen?.cancel();
   emit({ choice });
   loadPromise = null;
+  cancelUpgrade();
   killWorker();
   void startModel();
 }
@@ -388,8 +567,9 @@ export function cancelGeneration(): void {
 }
 
 /* ---------- prompt ---------- */
-const MAX_TURNS = 6;
-const FAST_PROMPT = "You are Shadow, a friendly and helpful assistant. Answer clearly, correctly and briefly.";
+/** Short history keeps the prompt small: on a phone CPU every extra token adds to the wait for the first word. */
+const MAX_TURNS = 4;
+const MAX_HISTORY_REPLY_CHARS = 400;
 
 export function messageForModel(message: ChatMessage): string {
   const file = message.attachment;
@@ -407,7 +587,11 @@ export function promptMessages(messages: ChatMessage[]): { role: "system" | "use
   for (let index = messages.length - 1; index >= 0 && recent.length < MAX_TURNS; index -= 1) {
     const message = messages[index];
     if (!message || (message.role !== "user" && message.role !== "assistant")) continue;
-    const content = messageForModel(message).trim();
+    let content = messageForModel(message).trim();
+    // Older replies are context only; keep them short.
+    if (message.role === "assistant" && recent.length > 0 && content.length > MAX_HISTORY_REPLY_CHARS) {
+      content = `${content.slice(0, MAX_HISTORY_REPLY_CHARS)}…`;
+    }
     if (!content) continue;
     if (content.length > budget && recent.length > 0) break;
     recent.push({ role: message.role, content: content.slice(0, Math.max(budget, 200)) });
@@ -418,9 +602,7 @@ export function promptMessages(messages: ChatMessage[]): { role: "system" | "use
   const last = messages[messages.length - 1];
   if (last?.role === "user" && last.attachment?.kind === "text" && recent.length > 1) recent.splice(1);
   recent.reverse();
-  // The 135M model drifts into "I can't access your data" replies with the longer persona, so it gets a plain one.
-  const system = current?.tier === "fast" ? FAST_PROMPT : PERSONA_PROMPT;
-  return [{ role: "system", content: system }, ...recent];
+  return [{ role: "system", content: PERSONA_PROMPT }, ...recent];
 }
 
 /* ---------- generation with watchdog ---------- */
@@ -504,7 +686,11 @@ function runGeneration(
         }, 3000);
       },
     };
-    w.postMessage({ type: "generate", id, messages: prompt, maxNewTokens: MAX_NEW_TOKENS, sample: current?.tier === "smart" });
+    const smart = current?.tier === "smart";
+    // Greedy decoding: in the eval, sampling (even at 0.4) made both models drift into "I don't know" loops.
+    const stall = Boolean(debugFlags().stallOnce);
+    if (stall) clearDebugFlag("stallOnce");
+    w.postMessage({ type: "generate", id, messages: prompt, maxNewTokens: smart ? MAX_NEW_TOKENS : 160, sample: false, temperature: 0.4, debugStall: stall });
   });
 }
 
@@ -515,12 +701,41 @@ async function ensureWorker(): Promise<void> {
   if (!worker || status.phase !== "ready") throw new Error(status.error || "The model is not ready yet.");
 }
 
+/**
+ * Questions about Shadow itself get a fixed, true answer. Small models will happily claim
+ * they "send data" or invent a backstory, which is the one thing a privacy demo cannot get wrong.
+ */
+export function aboutShadowAnswer(text: string): string | null {
+  const q = text.toLowerCase().replace(/[^a-z0-9' ]+/g, " ").replace(/\s+/g, " ").trim();
+  if (q.length > 120) return null;
+  const asksAboutApp = /^(do|does|did|will|would|can|could|is|are)\b/.test(q) && /\b(you|it|this|this app|shadow)\b/.test(q);
+  const privacy =
+    asksAboutApp &&
+    (/\b(send|sends|share|shares|upload|uploads|leak|leaks|track|tracks|sell|sells|spy|collect|collects|store|stores|save|saves)\b.*\b(my|our) (data|messages?|chats?|info|information|conversations?)\b/.test(q) ||
+      /\b(send|share|upload|connect|go)\b.*\b(to|over|on) the (internet|cloud|web|server|servers)\b/.test(q) ||
+      /\b(private|secure|offline|online)\b\s*$/.test(q) ||
+      /\b(need|use|require)s? (the )?(internet|wifi|wi fi|a connection|a server)\b/.test(q));
+  if (privacy) {
+    return "No. I run entirely on this device. Your messages are never sent anywhere: the network seal at the top counts the bytes this app sends, and it stays at 0. Chats are encrypted with your passphrase and stored only in this browser. The only download was the AI model itself, once.";
+  }
+  if (/^((who|what) are you|what is shadow|are you (an? )?(ai|bot|robot|human|real|chatgpt))$/.test(q)) {
+    return "I'm Shadow, a private AI assistant that runs fully on this device. Nothing you type leaves it, and I keep working in airplane mode.";
+  }
+  return null;
+}
+
 export async function generateReply(
   messages: ChatMessage[],
   onText: (chunk: string) => void,
   onReset?: () => void,
 ): Promise<GenResult> {
   if (busy) throw new Error("Shadow is still answering.");
+  const lastUser = messages[messages.length - 1];
+  const fixed = lastUser?.role === "user" && !lastUser.attachment ? aboutShadowAnswer(lastUser.content) : null;
+  if (fixed) {
+    onText(fixed);
+    return { text: fixed, tokens: 0, tokensPerSec: status.tokensPerSec ?? 0 };
+  }
   busy = true;
   try {
     await ensureWorker();

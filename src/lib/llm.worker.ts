@@ -6,12 +6,14 @@ import "./worker-guard";
  * deadlock or starve when it runs on a phone's main thread, which is what left replies stuck on "…".
  */
 import {
+  AutoModelForCausalLM,
+  AutoTokenizer,
   InterruptableStoppingCriteria,
   TextStreamer,
   env,
-  pipeline,
   type DataType,
-  type TextGenerationPipeline,
+  type PreTrainedModel,
+  type PreTrainedTokenizer,
 } from "@huggingface/transformers";
 
 type LoadMsg = {
@@ -32,11 +34,14 @@ type GenerateMsg = {
   messages: { role: string; content: string }[];
   maxNewTokens: number;
   sample: boolean;
+  temperature: number;
+  debugStall?: boolean;
 };
 type InMsg = LoadMsg | GenerateMsg | { type: "interrupt" };
 
 const ctx = self as unknown as DedicatedWorkerGlobalScope;
-let generator: TextGenerationPipeline | null = null;
+let model: PreTrainedModel | null = null;
+let tokenizer: PreTrainedTokenizer | null = null;
 let stopper: InterruptableStoppingCriteria | null = null;
 
 const files = new Map<string, { loaded: number; total: number }>();
@@ -79,53 +84,94 @@ async function load(msg: LoadMsg) {
     wasm.wasmPaths = { mjs: msg.wasmMjs, wasm: msg.wasmBin };
   }
   files.clear();
-  generator = await pipeline("text-generation", msg.model, {
+  const options = { local_files_only: msg.local, progress_callback: onProgress };
+  tokenizer = await AutoTokenizer.from_pretrained(msg.model, options);
+  model = await AutoModelForCausalLM.from_pretrained(msg.model, {
+    ...options,
     dtype: msg.dtype as DataType,
     device: msg.device,
-    local_files_only: msg.local,
-    progress_callback: onProgress,
   });
+  let warmTps: number | null = null;
   if (msg.warmup) {
     ctx.postMessage({ type: "warming" });
-    await generator([{ role: "user", content: "Hi" }], { max_new_tokens: 2, do_sample: false });
+    const result = await run([{ role: "user", content: "Say hi." }], 8, false, 0, null);
+    warmTps = result.tokens > 1 ? (result.tokens - 1) / Math.max(0.001, (result.ms - result.firstMs) / 1000) : null;
   }
-  ctx.postMessage({ type: "ready" });
+  ctx.postMessage({ type: "ready", warmTps });
 }
 
-async function generate(msg: GenerateMsg) {
-  if (!generator) throw new Error("The model is not ready yet.");
+function encode(messages: { role: string; content: string }[]) {
+  if (!tokenizer) throw new Error("The model is not ready yet.");
+  // enable_thinking=false keeps Qwen3 in fast, non-thinking mode; other templates ignore it.
+  return tokenizer.apply_chat_template(messages as never, {
+    add_generation_prompt: true,
+    return_dict: true,
+    enable_thinking: false,
+  } as never) as unknown as Record<string, unknown>;
+}
+
+async function run(
+  messages: { role: string; content: string }[],
+  maxNewTokens: number,
+  sample: boolean,
+  temperature: number,
+  id: number | null,
+): Promise<{ text: string; tokens: number; ms: number; firstMs: number }> {
+  if (!model || !tokenizer) throw new Error("The model is not ready yet.");
   const stopping = new InterruptableStoppingCriteria();
-  stopper = stopping;
+  if (id != null) stopper = stopping;
   let tokens = 0;
+  let firstMs = 0;
   const started = performance.now();
   let text = "";
-  const streamer = new TextStreamer(generator.tokenizer, {
+  let inThink = false;
+  const streamer = new TextStreamer(tokenizer, {
     skip_prompt: true,
     skip_special_tokens: true,
-    callback_function: (chunk: string) => {
+    callback_function: (raw: string) => {
+      if (!raw) return;
+      // Drop any reasoning block a model might still emit.
+      let chunk = raw;
+      if (chunk.includes("<think>")) inThink = true;
+      if (inThink) {
+        const close = chunk.indexOf("</think>");
+        if (close === -1) return;
+        inThink = false;
+        chunk = chunk.slice(close + "</think>".length);
+      }
+      if (!text) chunk = chunk.replace(/^\s+/, "");
       if (!chunk) return;
       text += chunk;
-      ctx.postMessage({ type: "chunk", id: msg.id, chunk });
+      if (id != null) ctx.postMessage({ type: "chunk", id, chunk });
     },
     token_callback_function: (batch: bigint[]) => {
       tokens += batch.length;
-      ctx.postMessage({ type: "token", id: msg.id, tokens, ms: performance.now() - started });
+      if (tokens === batch.length) firstMs = performance.now() - started;
+      if (id != null) ctx.postMessage({ type: "token", id, tokens, ms: performance.now() - started });
     },
   });
   try {
-    await generator(msg.messages, {
-      max_new_tokens: msg.maxNewTokens,
-      do_sample: msg.sample,
-      temperature: 0.6,
-      top_p: 0.9,
+    const inputs = encode(messages);
+    await model.generate({
+      ...inputs,
+      max_new_tokens: maxNewTokens,
+      do_sample: sample,
+      ...(sample ? { temperature, top_p: 0.9 } : {}),
       repetition_penalty: 1.1,
       streamer,
       stopping_criteria: stopping,
-    });
+    } as never);
   } finally {
     if (stopper === stopping) stopper = null;
   }
-  ctx.postMessage({ type: "done", id: msg.id, text, tokens, ms: performance.now() - started });
+  return { text, tokens, ms: performance.now() - started, firstMs };
+}
+
+async function generate(msg: GenerateMsg) {
+  // Test hook: hang like a deadlocked runtime so the watchdog has to recover.
+  if (msg.debugStall) await new Promise(() => undefined);
+  const result = await run(msg.messages, msg.maxNewTokens, msg.sample, msg.temperature, msg.id);
+  ctx.postMessage({ type: "done", id: msg.id, text: result.text, tokens: result.tokens, ms: result.ms });
 }
 
 ctx.onmessage = (event: MessageEvent<InMsg>) => {
