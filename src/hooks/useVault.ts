@@ -51,9 +51,9 @@ export function useVault() {
       .then((exists) => {
         if (!cancelled) setPhase(exists ? "unlock" : "create");
       })
-      .catch((reason: unknown) => {
+      .catch(() => {
         if (cancelled) return;
-        setError(reason instanceof Error ? reason.message : "This browser blocked local storage.");
+        setError("This browser blocked local storage.");
         setPhase("create");
       });
     return () => {
@@ -115,8 +115,8 @@ export function useVault() {
       setTombstone(false);
       remember([created]);
       setPhase("ready");
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Could not create the vault.");
+    } catch {
+      setError("Couldn't create the vault. Try again.");
     } finally {
       setBusy(false);
     }
@@ -149,8 +149,8 @@ export function useVault() {
       setTombstone(false);
       remember(items);
       setPhase("ready");
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Could not unlock.");
+    } catch {
+      setError("Couldn't unlock. Try again.");
     } finally {
       setBusy(false);
     }
@@ -254,8 +254,8 @@ export function useVault() {
       setTombstone(false);
       setError(null);
       setPhase("create");
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Could not delete the vault.");
+    } catch {
+      setError("Couldn't reset the vault. Try again.");
     } finally {
       setBusy(false);
     }

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
 import { MAX_INPUT_CHARS } from "../config";
-import { cancelGeneration, generateReply, retryModel, type ModelStatus } from "../lib/engine";
+import { cancelGeneration, friendlyReplyError, generateReply, retryModel, type ModelStatus } from "../lib/engine";
 import { ACCEPT, attachmentNote, readAttachment } from "../lib/files";
 import { DownloadProgress } from "./DownloadProgress";
 import { formatRemaining, TTL_OPTIONS, ttlIdFromMs, type TtlId } from "../lib/time";
@@ -88,7 +88,7 @@ export function ChatScreen(props: Props) {
       );
       assistant.content = result.text || assistant.content;
       if (!assistant.content.trim()) {
-        assistant.content = "Shadow returned an empty reply. Try asking again.";
+        assistant.content = "Shadow has nothing to add. Try asking again.";
       }
       await props.onSave(
         chat.id,
@@ -96,10 +96,10 @@ export function ChatScreen(props: Props) {
         true,
       );
     } catch (error) {
-      const message = error instanceof Error ? error.message : "The reply failed.";
+      const message = friendlyReplyError(error);
       setSendError(message);
       setLastFailed({ text, attachment: file ?? null });
-      assistant.content = assistant.content.trim() || `The reply stopped. ${message}`;
+      assistant.content = assistant.content.trim() || message;
       await props.onSave(
         chat.id,
         seeded.map((item) => (item.id === assistant.id ? { ...assistant } : item)),
@@ -161,11 +161,10 @@ export function ChatScreen(props: Props) {
               <p className="text-xs text-faint tabular-nums">
                 {props.model.phase === "ready" ? (props.model.backend === "WebGPU" ? "GPU" : "On-device") : props.model.phase === "error" ? "Stopped" : "Loading"}
                 {props.model.tokensPerSec == null ? "" : ` · ${props.model.tokensPerSec.toFixed(1)} tok/s`}
-                {props.model.firstTokenMs == null ? "" : ` · first word ${(props.model.firstTokenMs / 1000).toFixed(1)}s`}
               </p>
               {props.model.upgrade ? (
                 <p className="text-xs text-faint tabular-nums" data-testid="upgrade-progress">
-                  Getting Smart ready: {Math.round(props.model.upgrade.loaded / 1e6)} of {Math.round(props.model.upgrade.total / 1e6)} MB · keep this screen open
+                  Downloading Smart: {Math.round(props.model.upgrade.loaded / 1e6)} of {Math.round(props.model.upgrade.total / 1e6)} MB · keep this screen on
                 </p>
               ) : null}
             </div>
@@ -207,12 +206,12 @@ export function ChatScreen(props: Props) {
           >
             {props.tombstone ? (
               <p data-testid="tombstone" className="font-serif text-2xl">
-                That chat deleted itself.
+                This chat deleted itself.
               </p>
             ) : null}
             {!props.tombstone && props.messages.length === 0 ? (
               <p className="max-w-md font-serif text-2xl leading-snug text-paper">
-                Ask below. The reply is computed on this device, then encrypted before it is saved.
+                Ask below. Replies are written on this device, then encrypted before they're saved.
               </p>
             ) : null}
             <div className="mx-auto flex max-w-2xl flex-col gap-5">

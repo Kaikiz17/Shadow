@@ -60,14 +60,14 @@ export function SettingsDialog({
         <div className="overflow-y-auto px-5 py-5">
           <DialogTitle className="font-serif text-2xl">Settings</DialogTitle>
           <DialogDescription className="mt-2 text-sm leading-6 text-muted">
-            Shadow keeps chats in an encrypted vault in this browser. The passphrase is never written down and never sent.
+            Chats stay in an encrypted vault on this device. Your passphrase is never stored and never sent.
           </DialogDescription>
 
           {confirming ? (
             <div className="mt-5 rounded-lg border border-danger/50 bg-ink-sunken p-4">
               <p className="text-sm leading-6">
-                This deletes the encrypted chats, the passphrase check, the cached model, and the offline copy of the app.
-                The next visit downloads the model again.
+                This permanently deletes every saved chat, the passphrase, and the offline copy of Shadow.
+                The next visit will download the model again.
               </p>
               <div className="mt-4 flex gap-2">
                 <Button variant="outline" onClick={() => setConfirming(false)} disabled={wiping}>
@@ -91,16 +91,16 @@ export function SettingsDialog({
               <section>
                 <h2 className="font-medium text-paper">Model</h2>
                 <p className="text-muted">
-                  {model.label || "Not loaded"}
-                  {model.backend ? ` · ${model.backend}` : ""}
+                  {model.label || "Not ready yet"}
+                  {model.backend === "WebGPU" ? " · GPU" : model.backend ? " · On this device" : ""}
                   {model.tokensPerSec != null ? ` · ${model.tokensPerSec.toFixed(1)} tok/s on the last reply` : ""}
                 </p>
                 <p className="text-muted">{model.detail}</p>
                 <div className="mt-3 grid grid-cols-2 gap-2" role="radiogroup" aria-label="Model">
                   {(
                     [
-                      ["smart", "Smart (default)", "Qwen3-0.6B when this device runs it well"],
-                      ["fast", "Lite (fastest, less smart)", "SmolLM2-135M"],
+                      ["smart", "Smart (default)", "The full model, when this device can run it"],
+                      ["fast", "Lite — fastest", "A compact model for quicker replies"],
                     ] as const
                   ).map(([id, name, hint]) => (
                     <button
@@ -119,7 +119,7 @@ export function SettingsDialog({
                 </div>
                 {model.upgrade ? (
                   <p className="mt-2 text-xs text-faint" data-testid="upgrade-line">
-                    Downloading {model.upgrade.label} in the background: {Math.round(model.upgrade.loaded / 1e6)} of {Math.round(model.upgrade.total / 1e6)} MB. Lite answers meanwhile.
+                    Downloading Smart in the background: {Math.round(model.upgrade.loaded / 1e6)} of {Math.round(model.upgrade.total / 1e6)} MB. You can keep chatting on Lite.
                   </p>
                 ) : null}
                 {model.note ? <p className="mt-2 text-xs text-faint" data-testid="model-note">{model.note}</p> : null}
@@ -137,22 +137,22 @@ export function SettingsDialog({
                   </Button>
                 ) : (
                   <p className="text-muted">
-                    On iPhone, use Share, then Add to Home Screen. On desktop, use the browser's install or app menu after the model has loaded once.
+                    On iPhone, open Share and tap Add to Home Screen. On a computer, use the browser's install or app menu after the model has loaded once.
                   </p>
                 )}
               </section>
               <section>
-                <h2 className="font-medium text-paper">Camera questions</h2>
+                <h2 className="font-medium text-paper">Files and photos</h2>
                 <p className="text-muted">
-                  Not in this build. A second vision model is another large download and another model in memory. On mid-range phones that often freezes the tab and takes the chat down with it. Chat stays on one model path that can finish.
+                  Attach a text or code file and ask about it. Pictures stay on this device; Shadow doesn't interpret images yet.
                 </p>
               </section>
               <section>
-                <h2 className="font-medium text-paper">What is enforced</h2>
+                <h2 className="font-medium text-paper">Privacy</h2>
                 <p className="text-muted">
                   {pagesLoadsFromHuggingFace()
-                    ? "GitHub Pages cannot store the model files (they are larger than 100 MB). This build may download them once from Hugging Face. That download is a GET with no chat text. After it is cached, replies send nothing. Chats are AES-GCM ciphertext in IndexedDB. The seal counts fetch, XHR, WebSocket, and beacon attempts. Anything other than this site or Hugging Face is blocked."
-                    : "The page's content security policy allows connections only to this site. The model runtime refuses remote weights. Chats are AES-GCM ciphertext in IndexedDB. The seal counts fetch, XHR, WebSocket, and beacon attempts."}
+                    ? "Chats are encrypted on this device and never leave it. The only download is the model, once, with no chat text attached. After that, Shadow works offline. The network seal counts every attempt to send data."
+                    : "Chats are encrypted on this device and never leave it. The model is stored on this site, so Shadow can work fully offline. The network seal counts every attempt to send data."}
                 </p>
                 {storage ? <p className="mt-2 text-faint">{storage}</p> : null}
               </section>
@@ -185,7 +185,7 @@ export function MonitorDialog({
         <div className="overflow-y-auto px-5 py-5">
           <DialogTitle className="font-serif text-2xl">Network seal</DialogTitle>
           <DialogDescription className="mt-2 text-sm leading-6 text-muted">
-            Bytes sent counts request bodies. A chat sends none. On this copy the model is on the site. A GitHub Pages copy downloads it once from Hugging Face, then stays at 0.
+            The seal counts data this page tries to send. Chats send none. The model downloads once, then the counter stays at 0.
           </DialogDescription>
           <p className="mt-4 font-serif text-4xl text-paper" data-testid="bytes-sent">
             {net.externalSucceeded > 0 ? "Leak" : `${net.bytesSent} bytes sent`}
@@ -193,8 +193,8 @@ export function MonitorDialog({
           <dl className="mt-4 grid grid-cols-2 gap-3 text-sm">
             <Stat label="Attempts" value={String(net.attempts)} />
             <Stat label="Blocked" value={String(net.blocked)} />
-            <Stat label="Same-origin reads" value={String(net.sameOrigin)} />
-            <Stat label="External allowed" value={String(net.externalSucceeded)} />
+            <Stat label="Local reads" value={String(net.sameOrigin)} />
+            <Stat label="Off-site allowed" value={String(net.externalSucceeded)} />
             <Stat label="Model downloads" value={String(net.modelDownloads ?? 0)} />
           </dl>
           <Button
@@ -210,18 +210,18 @@ export function MonitorDialog({
                 .finally(() => setRunning(false));
             }}
           >
-            {running ? "Probing…" : "Leak test"}
+            {running ? "Testing…" : "Leak test"}
           </Button>
           {probes.length > 0 ? (
             <ul className="mt-4 space-y-2 text-sm" data-testid="leak-result">
               {probes.map((probe) => (
                 <li key={probe.kind} className="rounded-md border border-line px-3 py-2">
-                  <span className="font-medium capitalize">{probe.kind}</span>
+                  <span className="font-medium">{probe.kind === "xhr" ? "Request" : probe.kind === "websocket" ? "Connection" : probe.kind === "fetch" ? "Request" : probe.kind}</span>
                   {" · "}
                   <span className={probe.result === "succeeded" ? "text-danger" : "text-seal"}>
                     {probe.result === "succeeded" ? "Left the browser" : probe.result === "blocked" ? "Blocked" : "Failed"}
                   </span>
-                  {probe.detail ? <span className="mt-1 block text-faint">{probe.detail}</span> : null}
+                  {probe.result === "succeeded" && probe.detail ? <span className="mt-1 block text-faint">{probe.detail}</span> : null}
                 </li>
               ))}
             </ul>
@@ -231,8 +231,9 @@ export function MonitorDialog({
             {net.log.length === 0 ? <li>No attempts yet.</li> : null}
             {net.log.slice(0, 12).map((entry, index) => (
               <li key={`${entry.url}-${index}`} className="break-all">
-                {entry.kind.toUpperCase()} {entry.method} {entry.external ? "external" : "local"}{" "}
-                {entry.blocked ? "blocked" : `${entry.bytesSent} B`} · {entry.url}
+                {entry.kind === "model"
+                  ? "Model download"
+                  : `${entry.kind === "websocket" ? "WebSocket" : entry.kind === "xhr" ? "Request" : entry.kind === "beacon" ? "Beacon" : "Request"} · ${entry.external ? "off-site" : "on this device"} · ${entry.blocked ? "blocked" : "allowed"}`}
               </li>
             ))}
           </ul>

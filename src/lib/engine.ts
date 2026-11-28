@@ -56,7 +56,7 @@ let status: ModelStatus = {
   phase: "loading",
   label: "",
   backend: "",
-  detail: "Preparing the on-device model",
+  detail: "Preparing the model",
   progress: null,
   loadedBytes: null,
   totalBytes: null,
@@ -175,7 +175,7 @@ async function hasLocal(dir: string): Promise<boolean> {
 function fastPlan(): Plan {
   return {
     tier: "fast",
-    label: "SmolLM2-135M (Lite)",
+    label: "Lite",
     localDir: "fallback",
     repo: REMOTE_REPOS.fallback,
     dtype: "int8",
@@ -191,8 +191,8 @@ function fastPlan(): Plan {
  */
 function smartPlan(gpu: boolean): Plan {
   return gpu
-    ? { tier: "smart", label: "Qwen3-0.6B (Smart)", localDir: "smart", repo: SMART_REPO, dtype: "q4f16", device: "webgpu", threads: defaultThreads(), bytes: 571_000_000 }
-    : { tier: "smart", label: "Qwen3-0.6B (Smart)", localDir: "smart", repo: SMART_REPO, dtype: "int8", device: "wasm", threads: defaultThreads(), bytes: 619_000_000 };
+    ? { tier: "smart", label: "Smart", localDir: "smart", repo: SMART_REPO, dtype: "q4f16", device: "webgpu", threads: defaultThreads(), bytes: 571_000_000 }
+    : { tier: "smart", label: "Smart", localDir: "smart", repo: SMART_REPO, dtype: "int8", device: "wasm", threads: defaultThreads(), bytes: 619_000_000 };
 }
 
 const SMART_REPO = "onnx-community/Qwen3-0.6B-ONNX";
@@ -298,7 +298,7 @@ function loadOnWorker(
 }
 
 function readyDetail(plan: Plan): string {
-  return plan.device === "webgpu" ? "Running on this device's GPU" : `Running on this device's CPU${plan.threads > 1 ? ` · ${plan.threads} threads` : ""}`;
+  return plan.device === "webgpu" ? "Running on this device's GPU" : "Running on this device";
 }
 
 async function loadPlan(plan: Plan, warmup = true): Promise<number | null> {
@@ -332,7 +332,7 @@ async function loadPlan(plan: Plan, warmup = true): Promise<number | null> {
         progress: total > 0 ? Math.min(100, (loaded / total) * 100) : null,
         detail: remote ? `Downloading ${plan.label}` : `Loading ${plan.label}`,
       }),
-    () => emit({ detail: "Warming up", progress: 100, downloading: false }),
+    () => emit({ detail: "Almost ready", progress: 100, downloading: false }),
   );
   current = plan;
   emit({
@@ -407,7 +407,7 @@ async function upgradeToSmart(target: Plan): Promise<void> {
   if (!cached) {
     const free = await freeBytes();
     if (free != null && free < plan.bytes * 1.15) {
-      emit({ note: `Smart needs about ${Math.round(plan.bytes / 1e6)} MB of storage and this browser only allows ${Math.max(0, Math.round(free / 1e6))} MB, so Shadow stays on Lite.` });
+      emit({ note: "This device doesn't have enough free storage for Smart, so Shadow is using Lite." });
       return;
     }
   }
@@ -435,7 +435,7 @@ async function upgradeToSmart(target: Plan): Promise<void> {
     w.terminate();
     upgradeWorker = null;
     if (plan.device === "webgpu") sessionStorage.setItem("shadow-skip-webgpu", "1");
-    emit({ upgrade: null, note: "Smart did not load on this device, so Shadow is using Lite." });
+    emit({ upgrade: null, note: "Smart isn't available on this device, so Shadow is using Lite." });
     return;
   }
   if (seq !== upgradeSeq) {
@@ -445,7 +445,7 @@ async function upgradeToSmart(target: Plan): Promise<void> {
   if (tps != null && tps < MIN_SMART_TPS) {
     w.terminate();
     upgradeWorker = null;
-    emit({ upgrade: null, note: `Smart ran at ${tps.toFixed(1)} words a second here, too slow to chat, so Shadow is using Lite.` });
+    emit({ upgrade: null, note: "Running Lite for best speed on this device." });
     return;
   }
   // Swap once no reply is running.
@@ -514,8 +514,7 @@ async function runLoad(): Promise<void> {
   const forced = Number(debugFlags().liteTps || 0);
   if (forced > 0) liteTps = forced;
   if (!gpu && (liteTps == null || liteTps < LITE_TPS_FOR_SMART_CPU)) {
-    const estimate = liteTps == null ? "" : ` (about ${Math.max(0.1, liteTps * 0.19).toFixed(1)} words a second)`;
-    emit({ note: `This device has no fast GPU, and Smart would be too slow on its CPU${estimate}. Shadow uses Lite here.` });
+    emit({ note: "Running Lite for best speed on this device." });
     return;
   }
   void upgradeToSmart(smart);
@@ -525,8 +524,18 @@ function friendlyLoadError(message: string): string {
   if (/not found locally|Could not locate file|404|Failed to fetch|NetworkError|network/i.test(message)) {
     return "The model could not be downloaded. Check your connection and tap Retry. Files already downloaded are kept.";
   }
-  if (/quota|storage/i.test(message)) return "This phone is out of storage for the model. Free some space and tap Retry.";
-  return message;
+  if (/quota|storage/i.test(message)) return "This device is out of storage for the model. Free some space and tap Retry.";
+  return "The model couldn't start. Tap Retry.";
+}
+
+export function friendlyReplyError(error: unknown): string {
+  const message = error instanceof Error ? error.message : "";
+  if (/too long|no first token|stalled|StuckError/i.test(message) || (error && error.constructor && error.constructor.name === "StuckError")) {
+    return "The reply took too long. Tap Try again.";
+  }
+  if (/not ready/i.test(message)) return "The model isn't ready yet.";
+  if (/still answering/i.test(message)) return "Shadow is still answering.";
+  return "The reply didn't finish. Tap Try again.";
 }
 
 export function startModel(): Promise<void> {
@@ -759,7 +768,7 @@ export async function generateReply(
       } else {
         next = { ...plan, threads: 1 };
       }
-      emit({ phase: "loading", detail: stuck ? "Shadow got stuck. Restarting the model…" : "Restarting the model…", fallback: next.tier !== plan.tier });
+      emit({ phase: "loading", detail: "Restarting the model…", fallback: next.tier !== plan.tier });
       try {
         await loadPlan(next, false);
         loadPromise = Promise.resolve();
@@ -774,8 +783,8 @@ export async function generateReply(
       } catch (second) {
         killWorker();
         loadPromise = null;
-        emit({ phase: "error", error: "Shadow could not answer on this device. Tap Retry or switch to Fast in settings.", progress: null });
-        throw second instanceof StuckError ? new Error("Shadow took too long to answer.") : second;
+        emit({ phase: "error", error: "Shadow couldn't answer just now. Tap Retry, or choose Lite in Settings.", progress: null });
+        throw second instanceof StuckError ? new Error("The reply took too long. Tap Try again.") : second;
       }
     }
   } finally {

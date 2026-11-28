@@ -35,8 +35,8 @@ async function thumbnail(file: File): Promise<string> {
 }
 
 export function attachmentNote(attachment: Attachment): string | null {
-  if (attachment.kind === "image") return "Shadow can't see images yet, that needs a vision model. The picture stays on this device.";
-  if (attachment.kind === "unsupported") return "Shadow can read text files (.txt, .md, .csv, .json, code). For a PDF, copy its text into a .txt file or paste it.";
+  if (attachment.kind === "image") return "Pictures stay on this device. Shadow doesn't interpret images yet — describe it in a message and I can still help.";
+  if (attachment.kind === "unsupported") return "Shadow can read text and code files. For a PDF, copy the text into a .txt file or paste it here.";
   if (attachment.truncated) return `Only the first ${MAX_FILE_CHARS.toLocaleString()} characters fit in Shadow's memory.`;
   return null;
 }

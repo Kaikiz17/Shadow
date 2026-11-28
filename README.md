@@ -1,10 +1,10 @@
 # Shadow
 
-Shadow is a private assistant that runs in the browser. After the app and its model have been saved on the device, a chat does not open a connection. Chats are encrypted in IndexedDB. A counter on the page stays at **0 bytes sent**, and a leak test shows that a call to another site is blocked.
+Shadow is a private AI assistant that runs in the browser. After the app and its model have been saved on the device, a chat does not open a connection. Chats are encrypted on the device. A counter on the page stays at **0 bytes sent**, and a leak test shows that a call to another site is blocked.
 
-The assistant is Qwen2.5-0.5B-Instruct when the browser has WebGPU. Browsers without WebGPU use SmolLM2-135M on WASM so the page still answers. A one-line switch in `src/config.ts` points the WebGPU path at a LoRA fine-tune once you have trained it on Vast.ai.
+**Smart** (default) is Qwen3-0.6B. It runs on WebGPU when the device has a fast GPU, otherwise it is offered after a speed check. **Lite** is SmolLM2-135M: a smaller model that starts quickly on phones. Shadow begins on Lite so you can chat while Smart downloads, then switches if this device can run it well.
 
-Camera questions are not in this build. A second vision model is another large download and a second model in memory. On a mid-range phone that combination often freezes the tab and takes the chat with it, so it was cut.
+Attach a text or code file and ask about it. Pictures stay on the device; image understanding is not included yet.
 
 ## Run it
 
@@ -17,13 +17,13 @@ npm run preview
 
 Open `http://127.0.0.1:47291`. The first launch downloads nothing from the public internet: `fetch-model` already saved the weights under `public/models/`, and the page is only allowed to connect to itself.
 
-Create a passphrase of at least 8 characters. It is not stored. Reloading locks the vault. If you forget the passphrase, use **Wipe everything** and start over. Old chats cannot be recovered.
+Create a passphrase of at least 8 characters. It is not stored. Reloading locks the vault. If you forget the passphrase, use **Forgot passphrase? Start fresh** on the unlock screen (chats are deleted; the model stays) or **Wipe everything** in Settings (the model is removed too).
 
 `npm run dev` is the same UI with hot reload. Offline install is the production build (`preview` or a static host), because that is the build that registers the service worker.
 
 ## Deploy on GitHub Pages
 
-GitHub Pages is the host for this project. It serves the app shell. It cannot store the weights: the Qwen ONNX file is 461 MB and the SmolLM file is 131 MB, and GitHub rejects any file over 100 MB (and warns above 50 MB). The Pages build therefore leaves the weights on Hugging Face and downloads them once. The ONNX Runtime files shipped with the site are about 26 MB each, under that warning.
+GitHub Pages hosts this project at [kaikiz17.github.io/Shadow](https://kaikiz17.github.io/Shadow/). It serves the app shell. It cannot store the weights: Smart is about 570–620 MB and Lite is about 137 MB, and GitHub rejects any file over 100 MB. The Pages build therefore leaves the weights on Hugging Face and downloads them once. The ONNX Runtime files shipped with the site are under GitHub's size warning.
 
 GitHub Pages also cannot set HTTP headers. The service worker adds `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` when it serves the page, then reloads once so the tab can become cross-origin isolated and use more than one WASM thread. If that does not stick, Shadow stays on one WASM thread. Chat still runs.
 
@@ -33,19 +33,14 @@ The content security policy for that build allows this site plus `huggingface.co
 
 ### Publish
 
-This environment cannot sign in to your GitHub account, so the site is not live yet. Do this once:
+The live site is [kaikiz17.github.io/Shadow](https://kaikiz17.github.io/Shadow/). To publish a fork:
 
-1. Create a **public** repository on GitHub (Settings → your account). Free GitHub Pages for a personal account requires a public repo. Any name works. Use `<your-username>.github.io` only if you want the site at the domain root.
-2. Push this project to that repository's `main` branch:
-   ```bash
-   git remote add github git@github.com:<your-username>/<repo>.git
-   git push -u github main
-   ```
-3. On the repository, open **Settings → Pages → Build and deployment** and set **Source** to **GitHub Actions**.
-4. Open the **Actions** tab. The workflow "Deploy GitHub Pages" runs on that push. If GitHub asks you to approve the `github-pages` environment, approve it.
-5. When the job is green, the site is `https://<your-username>.github.io/<repo>/` (or `https://<your-username>.github.io/` for a user site). The first visit downloads the model from Hugging Face. Later visits use the browser cache, including offline.
+1. Create a **public** GitHub repository. Free GitHub Pages for a personal account requires a public repo.
+2. Push this project to that repository's `main` branch.
+3. Open **Settings → Pages → Build and deployment** and set **Source** to **GitHub Actions**.
+4. When the "Deploy GitHub Pages" workflow is green, the site is `https://<your-username>.github.io/<repo>/`. The first visit downloads the model. Later visits use the browser cache, including offline.
 
-The measured fine-tune was worse than the base model, so Pages keeps loading `onnx-community/Qwen2.5-0.5B-Instruct`. The q8 export is still on disk at `training/outputs/browser/` (496 MB, not committed). To publish it anyway:
+Two LoRA fine-tunes on Vast.ai scored below the base model, so the site ships the published base weights (Smart loads `onnx-community/Qwen3-0.6B-ONNX`). A q8 export from an earlier attempt is still on disk at `training/outputs/browser/` (not committed). To publish a later, better fine-tune:
 
 ```bash
 export HF_TOKEN=hf_...
@@ -161,8 +156,9 @@ Not checked here: a physical phone, WebGPU, or the Qwen2.5-0.5B weights actually
 
 ## Credits
 
-- [Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct), Alibaba, Apache-2.0. Browser weights from [onnx-community/Qwen2.5-0.5B-Instruct](https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct).
-- [SmolLM2-135M-Instruct](https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct), Hugging Face, Apache-2.0, including its ONNX files.
+- [Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B), Alibaba, Apache-2.0. Browser weights from [onnx-community/Qwen3-0.6B-ONNX](https://huggingface.co/onnx-community/Qwen3-0.6B-ONNX).
+- [Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct), Alibaba, Apache-2.0, used in the Vast.ai fine-tune experiments.
+- [SmolLM2-135M-Instruct](https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct), Hugging Face, Apache-2.0, including its ONNX files (Lite).
 - [smol-smoltalk](https://huggingface.co/datasets/HuggingFaceTB/smol-smoltalk), Hugging Face, Apache-2.0.
 - [Transformers.js](https://huggingface.co/docs/transformers.js) and its ONNX Runtime Web build.
 - [ONNX Runtime](https://onnxruntime.ai/), Microsoft, MIT.
@@ -174,9 +170,9 @@ Not checked here: a physical phone, WebGPU, or the Qwen2.5-0.5B weights actually
 
 ## Limits
 
-- The 135M fallback is a small model. It will be wrong, including on easy arithmetic. The seal does not make it smarter. Qwen2.5-0.5B is the model the fine-tune is for, and it needs WebGPU.
-- 128 new tokens is the cap, so a request for a long essay will stop early.
+- Lite is a compact model chosen for speed on phones. Smart (Qwen3-0.6B) is used when the device can run it well, typically with WebGPU.
+- New replies are capped at 256 tokens, so a request for a long essay will stop early.
 - Encryption protects the chats from someone who has the database and not the passphrase. It does not protect a device that is already unlocked, and it is not an audited implementation.
 - The service worker and Cache Storage can be cleared by the browser. If that happens before you needed offline, load the app once more while online.
-- Both fine-tunes scored below the base model. The site keeps the published Qwen ONNX. Attempt 1's q8 export was not shipped.
+- Both fine-tunes scored below the base model, so the site ships the published base weights. Attempt 1's q8 export was not shipped.
 - There is no camera, no account, and no server.

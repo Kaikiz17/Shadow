@@ -46,7 +46,7 @@ export function LockScreen({
     <main className="mx-auto flex min-h-dvh w-full max-w-lg flex-col px-5 py-6">
       <header className="flex items-start justify-between gap-3">
         <Wordmark>
-          <p className="mt-2 max-w-xs text-sm leading-5 text-muted">A private assistant that stays on this device.</p>
+          <p className="mt-2 max-w-xs text-sm leading-5 text-muted">A private AI assistant that stays on this device.</p>
         </Wordmark>
         <div className="flex items-center gap-2">
           <Seal state={net} onClick={onOpenMonitor} />
@@ -62,8 +62,8 @@ export function LockScreen({
         </h1>
         <p className="mt-3 text-sm leading-6 text-muted">
           {mode === "create"
-            ? "It locks your chats on this phone. Shadow never stores or sends it. Pick something you will remember."
-            : "Shadow locks when you reload. The passphrase never leaves this page."}
+            ? "It locks your chats on this device. Shadow never stores or sends it. Choose something you'll remember."
+            : "Shadow locks when you reload. The passphrase never leaves this device."}
         </p>
         <label className="mt-8 text-sm text-muted" htmlFor="passphrase">
           Passphrase
@@ -122,7 +122,7 @@ export function LockScreen({
           {model.phase === "loading" ? (
             <DownloadProgress model={model} />
           ) : (
-            <p className="text-sm text-faint">{model.phase === "ready" ? `${model.label} is ready, on this device` : model.error}</p>
+            <p className="text-sm text-faint">{model.phase === "ready" ? `${model.label} is ready, on this device` : model.error ?? "Preparing the model"}</p>
           )}
         </div>
         <Dialog open={forgot} onOpenChange={setForgot}>
@@ -130,7 +130,7 @@ export function LockScreen({
             <div className="px-5 py-5">
               <DialogTitle className="font-serif text-2xl">Start fresh?</DialogTitle>
               <DialogDescription className="mt-2 text-sm leading-6 text-muted">
-                Your passphrase can't be recovered, because it never leaves this device. Starting fresh permanently deletes every saved chat. The AI model stays downloaded.
+                Your passphrase can't be recovered, because it never leaves this device. Starting fresh permanently deletes every saved chat. The model stays on this device.
               </DialogDescription>
               <div className="mt-5 flex gap-2">
                 <Button variant="outline" onClick={() => setForgot(false)}>
