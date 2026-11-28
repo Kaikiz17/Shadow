@@ -185,7 +185,7 @@ export function MonitorDialog({
         <div className="overflow-y-auto px-5 py-5">
           <DialogTitle className="font-serif text-2xl">Network seal</DialogTitle>
           <DialogDescription className="mt-2 text-sm leading-6 text-muted">
-            The seal counts data this page tries to send. Chats send none. The model downloads once, then the counter stays at 0.
+            The seal counts data this page tries to send. On-device chats send none: the model downloads once, then the counter stays at 0. In Cloud mode, messages are encrypted · sent only to your Shadow server · nothing stored. Every other host stays blocked.
           </DialogDescription>
           <p className="mt-4 font-serif text-4xl text-paper" data-testid="bytes-sent">
             {net.externalSucceeded > 0 ? "Leak" : `${net.bytesSent} bytes sent`}
@@ -196,6 +196,7 @@ export function MonitorDialog({
             <Stat label="Local reads" value={String(net.sameOrigin)} />
             <Stat label="Off-site allowed" value={String(net.externalSucceeded)} />
             <Stat label="Model downloads" value={String(net.modelDownloads ?? 0)} />
+            <Stat label="Encrypted to your server" value={`${net.cloudRequests ?? 0} · ${(net.cloudBytes ?? 0).toLocaleString()} B`} />
           </dl>
           <Button
             className="mt-4"

@@ -44,3 +44,14 @@ describe("chooser", () => {
     expect(deviceSignature({ cores: 8, f16: false, isolated: true })).not.toBe(deviceSignature({ cores: 8, f16: false, isolated: false }));
   });
 });
+
+import { cloudHistory } from "../../src/lib/engine";
+describe("cloudHistory", () => {
+  it("starts with a user turn and alternates", () => {
+    const msgs = Array.from({ length: 17 }, (_, i) => ({ id: String(i), role: (i % 2 ? "assistant" : "user") as "user" | "assistant", content: `m${i}` }));
+    const h = cloudHistory(msgs);
+    expect(h[0].role).toBe("user");
+    expect(h.every((m, i) => i === 0 || m.role !== h[i - 1].role)).toBe(true);
+    expect(cloudHistory([{ id: "a", role: "user", content: "x" }, { id: "b", role: "user", content: "y" }])).toEqual([{ role: "user", content: "x\n\ny" }]);
+  });
+});

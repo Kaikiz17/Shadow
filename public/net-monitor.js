@@ -8,6 +8,8 @@
     externalSucceeded: 0,
     sameOrigin: 0,
     modelDownloads: 0,
+    cloudRequests: 0,
+    cloudBytes: 0,
     log: [],
   };
   const listeners = new Set();
@@ -22,6 +24,8 @@
       externalSucceeded: state.externalSucceeded,
       sameOrigin: state.sameOrigin,
       modelDownloads: state.modelDownloads,
+      cloudRequests: state.cloudRequests,
+      cloudBytes: state.cloudBytes,
       log: state.log.map((entry) => ({ ...entry })),
     };
   }
@@ -33,8 +37,14 @@
 
   function record(entry) {
     state.attempts += 1;
-    state.bytesSent += entry.bytesSent || 0;
-    if (entry.external && entry.model) {
+    if (entry.cloud && entry.bytesSent > 0 && entry.ok) {
+      // Encrypted chat to the user's own Shadow Cloud server (ciphertext only), counted separately.
+      state.cloudRequests += 1;
+      state.cloudBytes += entry.bytesSent || 0;
+    } else if (!entry.cloud) state.bytesSent += entry.bytesSent || 0;
+    if (entry.cloud) {
+      /* the user's own Shadow Cloud server: health checks and encrypted chat, never counted as a leak */
+    } else if (entry.external && entry.model) {
       // One-time model weight download from Hugging Face: a body-less GET, nothing of yours leaves.
       state.modelDownloads += 1;
     } else if (entry.external) {
@@ -70,6 +80,15 @@
     }
   }
 
+  function isCloud(url) {
+    try {
+      const host = new URL(url, location.href).hostname;
+      return Boolean(window.shadowCloudHost) && host === window.shadowCloudHost && host.endsWith(".trycloudflare.com");
+    } catch {
+      return false;
+    }
+  }
+
   function bodySize(body) {
     if (body == null) return 0;
     if (typeof body === "string") return new TextEncoder().encode(body).byteLength;
@@ -96,6 +115,7 @@
     const bytes = bodySize(init && "body" in init ? init.body : null);
     const external = isExternal(url);
     const model = external && isModelDownload(url, String(method || "GET").toUpperCase(), bytes);
+    const cloud = external && isCloud(url);
     const started = performance.now();
     try {
       const response = await originalFetch(input, init);
@@ -106,6 +126,7 @@
         bytesSent: bytes,
         external,
         model,
+        cloud,
         blocked: false,
         ok: true,
         status: response.status,
@@ -121,6 +142,7 @@
         bytesSent: 0,
         external,
         model,
+        cloud,
         blocked: true,
         ok: false,
         status: 0,

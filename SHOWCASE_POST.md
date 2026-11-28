@@ -6,23 +6,24 @@ Tag @vast_ai and add #BuiltOnVast. Keep the post public until 4 December. On dea
 
 ---
 
-## Main post (277 characters, paste this)
+## Main post (paste this)
 
 I built Shadow for the @vast_ai Fall 2026 Showcase. #BuiltOnVast
 
-A private AI in your browser. After one download it works offline. Chats stay encrypted on-device; the seal reads 0 bytes sent.
+A private AI with two engines: a 24B model on my own Vast GPU, end-to-end encrypted with nothing stored, and an on-device model that still answers offline.
 
-Smart is Qwen3-0.6B on WebGPU; phones use Lite.
 https://kaikiz17.github.io/Shadow/
 
 ---
 
 ## Optional thread
 
-2/ After the model is saved, a chat opens no connection. A leak test tries to reach another site and shows the block. The only download is the model itself, once, with none of your text attached.
+2/ Cloud mode runs Mistral Small 3.2 24B on an RTX 3090 I rent on Vast.ai. Your browser makes a fresh key each session and seals every message with AES-256-GCM (ECDH P-256) to a server key pinned in the app, on top of TLS. The server keeps no logs and stores nothing. Each reply carries a receipt with the ciphertext bytes sent.
 
-3/ I fine-tuned on Vast.ai into a short, privacy-honest persona. Two LoRA attempts on an RTX 3060 in Texas: 90.3 active GPU minutes, $0.38, cap $1.50. Both scored below the untouched checkpoint (knowledge 0.950 → 0.917, persona 0.894 → 0.818), so Shadow ships the base weights. The failed runs still meet the GPU-hour rule, and the receipt is in the repo.
+3/ Flip the switch to On-device, or lose signal, and Shadow answers from a model in your browser (Qwen3-0.6B on WebGPU, SmolLM2 on phones). The seal then reads 0 bytes sent, and the leak test shows every other site blocked.
 
-4/ Smart uses Qwen3-0.6B when the device has a fast GPU. Phones without one use Lite (SmolLM2-135M), so the demo still answers. Reused, not rewritten: Qwen3 and Qwen2.5 (Alibaba, Apache-2.0), SmolLM2 (Hugging Face, Apache-2.0), Transformers.js, and ONNX Runtime. The private shell, the network seal, and the training work are new.
+4/ To keep it cheap, the GPU sleeps when nobody is chatting and wakes for demo hours, so the whole cloud side runs on a few dollars of Vast credit. Chats stay encrypted on your device either way.
+
+5/ Reused, not rewritten: Mistral Small 3.2 (Mistral AI, Apache-2.0), llama.cpp, Qwen3 (Apache-2.0), SmolLM2 (Apache-2.0), Transformers.js, ONNX Runtime, cloudflared. New: the private shell, the encrypted cloud protocol and server, the network seal and receipts.
 
 Code: https://github.com/Kaikiz17/Shadow

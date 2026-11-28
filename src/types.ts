@@ -5,6 +5,8 @@ export type ChatMessage = {
   role: Role;
   content: string;
   attachment?: Attachment;
+  /** Privacy receipt for a reply written by Shadow Cloud. */
+  receipt?: { sentBytes: number; receivedBytes: number; sample: string; server: string };
 };
 
 export type Attachment = {
@@ -71,6 +73,9 @@ export type NetState = {
   externalSucceeded: number;
   sameOrigin: number;
   modelDownloads?: number;
+  /** Encrypted requests to the user's own Shadow Cloud server. */
+  cloudRequests?: number;
+  cloudBytes?: number;
   log: NetAttempt[];
 };
 

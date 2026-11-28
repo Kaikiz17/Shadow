@@ -1,5 +1,6 @@
 import { CONTEXT_CHAR_BUDGET, MAX_NEW_TOKENS, REMOTE_REPOS, pagesLoadsFromHuggingFace } from "../config";
-import { PERSONA_PROMPT } from "../persona";
+import { CLOUD_PROMPT, PERSONA_PROMPT } from "../persona";
+import { CloudError, checkCloud, cloudReply, type CloudState, type Receipt } from "./cloud";
 import {
   MODELS,
   deviceSignature,
@@ -39,6 +40,9 @@ export type ModelStatus = {
   threadsInUse: number | null;
   lastError: string | null;
   forced: string | null;
+  /** "cloud" = use Shadow Cloud when it is awake; "local" = on-device only. */
+  mode: "cloud" | "local";
+  cloud: CloudState;
 };
 
 type Plan = {
@@ -59,6 +63,48 @@ const STALL_MS = 20_000;
 const LOAD_STALL_MS = 120_000;
 
 const listeners = new Set<(status: ModelStatus) => void>();
+
+const MODE_KEY = "shadow-mode";
+function readMode(): "cloud" | "local" {
+  try {
+    return localStorage.getItem(MODE_KEY) === "local" ? "local" : "cloud";
+  } catch {
+    return "cloud";
+  }
+}
+
+let cloudTimer = 0;
+let cloudChecking: Promise<void> | null = null;
+/** Checks whether Shadow Cloud is awake. Never blocks replies: until it answers, on-device is used. */
+export function refreshCloud(): Promise<void> {
+  if (status.mode !== "cloud" || overrides.force || overrides.model) {
+    if (status.cloud !== "off") emit({ cloud: "off" });
+    return Promise.resolve();
+  }
+  if (cloudChecking) return cloudChecking;
+  if (status.cloud !== "online") emit({ cloud: "checking" });
+  cloudChecking = checkCloud()
+    .then((ok) => {
+      if (status.mode === "cloud") emit({ cloud: ok ? "online" : "asleep" });
+    })
+    .finally(() => {
+      cloudChecking = null;
+      window.clearTimeout(cloudTimer);
+      if (status.mode === "cloud") cloudTimer = window.setTimeout(() => void refreshCloud(), status.cloud === "online" ? 120_000 : 60_000);
+    });
+  return cloudChecking;
+}
+
+export function setMode(mode: "cloud" | "local"): void {
+  try {
+    localStorage.setItem(MODE_KEY, mode);
+  } catch {
+    /* private mode */
+  }
+  emit({ mode, cloud: mode === "cloud" ? status.cloud : "off" });
+  if (mode === "cloud") void refreshCloud();
+  else window.clearTimeout(cloudTimer);
+}
 
 function readChoice(): ModelChoice {
   try {
@@ -92,6 +138,8 @@ let status: ModelStatus = {
   threadsInUse: null,
   lastError: null,
   forced: null,
+  mode: readMode(),
+  cloud: "off",
 };
 
 let worker: Worker | null = null;
@@ -701,6 +749,7 @@ export function friendlyReplyError(error: unknown): string {
 }
 
 export function startModel(): Promise<void> {
+  if (status.cloud === "off" && status.mode === "cloud") void refreshCloud();
   if (!loadPromise) {
     loadPromise = runLoad().catch((error: unknown) => {
       const message = error instanceof Error ? error.message : "The model failed to load.";
@@ -777,7 +826,7 @@ export function promptMessages(messages: ChatMessage[]): { role: "system" | "use
 }
 
 /* ---------- generation with watchdog ---------- */
-type GenResult = { text: string; tokens: number; tokensPerSec: number };
+type GenResult = { text: string; tokens: number; tokensPerSec: number; receipt?: Receipt };
 
 class StuckError extends Error {}
 
@@ -936,12 +985,68 @@ export function aboutShadowAnswer(text: string): string | null {
   return null;
 }
 
+/** Last turns for the cloud model: strictly alternating user/assistant, starting with a user turn (Mistral's template requires it). */
+export function cloudHistory(messages: ChatMessage[], max = 16): { role: "user" | "assistant"; content: string }[] {
+  const out: { role: "user" | "assistant"; content: string }[] = [];
+  for (const m of messages) {
+    const content = messageForModel(m).trim();
+    if (!content) continue;
+    const last = out[out.length - 1];
+    if (last && last.role === m.role) last.content += `\n\n${content}`;
+    else out.push({ role: m.role, content });
+  }
+  let tail = out.slice(-max);
+  // Stay well inside the server's 8k-token context.
+  while (tail.length > 1 && tail.reduce((n, m) => n + m.content.length, 0) > 20_000) tail = tail.slice(1);
+  while (tail.length && tail[0].role !== "user") tail = tail.slice(1);
+  return tail;
+}
+
 export async function generateReply(
   messages: ChatMessage[],
   onText: (chunk: string) => void,
   onReset?: () => void,
 ): Promise<GenResult> {
   if (busy) throw new Error("Shadow is still answering.");
+  if (status.mode === "cloud" && status.cloud === "online") {
+    busy = true;
+    const ctl = new AbortController();
+    const id = ++genSeq;
+    activeGen = { id, cancel: () => ctl.abort() };
+    const started = performance.now();
+    let firstAt: number | null = null;
+    let streamed = "";
+    try {
+      const prompt = [{ role: "system", content: CLOUD_PROMPT }, ...cloudHistory(messages)];
+      const result = await cloudReply(
+        prompt,
+        (chunk) => {
+          if (firstAt == null) {
+            firstAt = performance.now();
+            emit({ firstTokenMs: Math.round(firstAt - started) });
+          }
+          streamed += chunk;
+          onText(chunk);
+        },
+        ctl.signal,
+      );
+      const seconds = Math.max((performance.now() - (firstAt ?? started)) / 1000, 0.001);
+      const tokensPerSec = result.tokens > 1 ? (result.tokens - 1) / seconds : 0;
+      emit({ tokensPerSec, lastTokens: result.tokens || null, note: null });
+      return { text: result.text, tokens: result.tokens, tokensPerSec, receipt: result.receipt };
+    } catch (error) {
+      if (ctl.signal.aborted) return { text: streamed, tokens: 0, tokensPerSec: 0 };
+      // Keep a half-finished cloud reply rather than starting over.
+      if (error instanceof CloudError && error.partial && streamed.trim()) return { text: streamed, tokens: 0, tokensPerSec: 0 };
+      console.info("Shadow: cloud unavailable, answering on-device", error instanceof Error ? error.message : error);
+      emit({ cloud: "asleep", note: "Cloud asleep — using on-device." });
+      onReset?.();
+      void refreshCloud();
+    } finally {
+      busy = false;
+      if (activeGen?.id === id) activeGen = null;
+    }
+  }
   const lastUser = messages[messages.length - 1];
   const fixed =
     lastUser?.role === "user" && !lastUser.attachment

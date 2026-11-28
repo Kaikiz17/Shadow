@@ -12,7 +12,8 @@ export function Seal({
   className?: string;
 }) {
   const leaking = state.externalSucceeded > 0;
-  const label = leaking ? "Leak" : state.bytesSent === 0 ? "0 bytes sent" : `${state.bytesSent} bytes sent`;
+  const cloud = !leaking && (state.cloudRequests ?? 0) > 0;
+  const label = leaking ? "Leak" : cloud ? "🔒 Encrypted · your server" : state.bytesSent === 0 ? "0 bytes sent" : `${state.bytesSent} bytes sent`;
   return (
     <button
       type="button"
@@ -21,7 +22,7 @@ export function Seal({
       aria-label={`Network seal, ${label}`}
       className={cn(
         "inline-flex h-10 shrink-0 items-center gap-2 whitespace-nowrap rounded-full px-2.5 text-xs font-medium sm:px-3 sm:text-sm",
-        leaking ? "bg-danger text-ink" : state.bytesSent === 0 ? "bg-seal text-seal-ink" : "bg-warn text-ink",
+        leaking ? "bg-danger text-ink" : cloud || state.bytesSent === 0 ? "bg-seal text-seal-ink" : "bg-warn text-ink",
         className,
       )}
     >

@@ -16,18 +16,24 @@ const MODEL_CACHE = "shadow-models";
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
   if (event.request.method !== "GET") {
-    if (url.origin !== self.location.origin) event.respondWith(Response.error());
+    // Only same-origin writes, plus encrypted chat POSTs to the user's Shadow Cloud server.
+    if (url.origin !== self.location.origin && !(isCloudHost(url) && url.pathname === "/chat")) event.respondWith(Response.error());
     return;
   }
 
   // Network guard for the page and the model worker: only this site and Hugging Face model files.
-  if (url.origin !== self.location.origin && !isModelHost(url.hostname)) {
+  if (url.origin !== self.location.origin && !isModelHost(url.hostname) && !isCloudHost(url)) {
     event.respondWith(Response.error());
     return;
   }
 
   if (event.request.mode === "navigate") {
     event.respondWith(serveNavigation());
+    return;
+  }
+
+  if (url.origin === self.location.origin && url.pathname.endsWith("/cloud.json")) {
+    event.respondWith(fetch(event.request).catch(() => new Response("{}", { headers: { "Content-Type": "application/json" } })));
     return;
   }
 
@@ -128,6 +134,11 @@ function notify(data) {
   self.clients.matchAll({ includeUncontrolled: true }).then((clients) => {
     for (const client of clients) client.postMessage({ type: "shadow-model-cached", ...data });
   });
+}
+
+// Shadow Cloud: the user's own end-to-end encrypted server, reached through a Cloudflare tunnel.
+function isCloudHost(url) {
+  return url.protocol === "https:" && url.hostname.endsWith(".trycloudflare.com");
 }
 
 function isModelHost(host) {

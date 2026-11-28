@@ -6,6 +6,9 @@
  */
 export const ACTIVE_MODEL = "base" as "base" | "finetuned";
 
+/** Shadow Cloud server public key (P-256, raw, base64). Pinned in the build: the app only talks to a server holding the matching private key. */
+export const CLOUD_PUBKEY = "BBQ17HeaVmON1vLDVObGf/fe12VwUwqDkBj8MOr7O6/NTSv4xggCStqvKmAcnfY8Q3GHezvBD4qA2k++RPHV2Mw=";
+
 export type ModelId = "base" | "finetuned" | "fallback";
 export type ModelDevice = "webgpu" | "wasm";
 

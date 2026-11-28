@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
 import { MAX_INPUT_CHARS } from "../config";
-import { cancelGeneration, friendlyReplyError, generateReply, retryModel, type ModelStatus } from "../lib/engine";
+import { cancelGeneration, friendlyReplyError, generateReply, retryModel, setMode, type ModelStatus } from "../lib/engine";
 import { ACCEPT, attachmentNote, readAttachment } from "../lib/files";
 import { DownloadProgress } from "./DownloadProgress";
 import { formatRemaining, TTL_OPTIONS, ttlIdFromMs, type TtlId } from "../lib/time";
 import type { Attachment, ChatMessage, ChatMeta, NetState } from "../types";
 import { Seal, Wordmark } from "./Seal";
+import { Markdown } from "./Markdown";
 import { Button } from "./ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "./ui/dialog";
 import { Textarea } from "./ui/textarea";
@@ -51,7 +52,8 @@ export function ChatScreen(props: Props) {
     if (node) node.scrollTop = node.scrollHeight;
   }, [props.messages, generating]);
 
-  const ready = props.model.phase === "ready";
+  const cloudReady = props.model.mode === "cloud" && props.model.cloud === "online";
+  const ready = props.model.phase === "ready" || cloudReady;
   const remaining =
     props.active?.expiresAt != null ? formatRemaining(props.active.expiresAt - props.now) : null;
 
@@ -87,6 +89,7 @@ export function ChatScreen(props: Props) {
         },
       );
       assistant.content = result.text || assistant.content;
+      if (result.receipt) (assistant as ChatMessage).receipt = result.receipt;
       if (!assistant.content.trim()) {
         assistant.content = "Shadow has nothing to add. Try asking again.";
       }
@@ -132,6 +135,7 @@ export function ChatScreen(props: Props) {
           New
         </Button>
         <div className="ml-auto flex items-center gap-2">
+          <ModeSwitch model={props.model} />
           <Seal state={props.net} onClick={props.onOpenMonitor} />
           <Button variant="ghost" size="sm" onClick={props.onLock}>
             Lock
@@ -155,13 +159,24 @@ export function ChatScreen(props: Props) {
         <section className="flex min-w-0 flex-1 flex-col">
           <div className="flex flex-wrap items-center gap-3 border-b border-line px-4 py-3" data-testid="stats">
             <div className="min-w-0 flex-1">
-              <p className="truncate text-sm text-paper">
-                {props.model.phase === "ready" ? props.model.label : props.model.detail}
+              <p className="truncate text-sm text-paper" data-testid="model-name">
+                {cloudReady ? "Shadow Cloud" : props.model.phase === "ready" ? props.model.label : props.model.detail}
               </p>
               <p className="text-xs text-faint tabular-nums">
-                {props.model.phase === "ready" ? (props.model.backend === "WebGPU" ? "GPU" : "On-device") : props.model.phase === "error" ? "Stopped" : "Loading"}
+                {cloudReady
+                  ? "Encrypted · your private GPU server"
+                  : props.model.phase === "ready"
+                    ? props.model.backend === "WebGPU"
+                      ? "GPU"
+                      : "On-device"
+                    : props.model.phase === "error"
+                      ? "Stopped"
+                      : "Loading"}
                 {props.model.tokensPerSec == null ? "" : ` · ${props.model.tokensPerSec.toFixed(1)} tok/s`}
               </p>
+              {props.model.mode === "cloud" && props.model.note && !cloudReady ? (
+                <p className="text-xs text-faint" data-testid="model-note">{props.model.note}</p>
+              ) : null}
               {props.model.upgrade ? (
                 <p className="text-xs text-faint tabular-nums" data-testid="upgrade-progress">
                   Downloading Smart: {Math.round(props.model.upgrade.loaded / 1e6)} of {Math.round(props.model.upgrade.total / 1e6)} MB · keep this screen on
@@ -218,14 +233,16 @@ export function ChatScreen(props: Props) {
               {props.messages.map((message) => (
                 <article
                   key={message.id}
+                  style={{ animation: "shadow-rise 220ms ease-out" }}
                   data-testid={message.role === "assistant" ? "assistant-message" : "user-message"}
                   className={message.role === "user" ? "ml-auto max-w-[85%] rounded-2xl bg-ink-raised px-4 py-3" : "max-w-[90%]"}
                 >
                   <p className="text-xs uppercase tracking-wide text-faint">{message.role === "user" ? "You" : "Shadow"}</p>
                   {message.attachment ? <AttachmentChip attachment={message.attachment} /> : null}
                   <p className={message.role === "assistant" ? "mt-1 whitespace-pre-wrap break-words font-serif text-lg leading-7" : "mt-1 whitespace-pre-wrap break-words text-sm leading-6"}>
-                    {message.content || (generating ? <span className="animate-pulse" data-testid="typing">…</span> : "")}
+                    {message.content ? (message.role === "assistant" ? <Markdown text={message.content} /> : message.content) : generating ? <span className="animate-pulse" data-testid="typing">…</span> : ""}
                   </p>
+                  {message.receipt ? <ReceiptTag receipt={message.receipt} /> : null}
                 </article>
               ))}
             </div>
@@ -388,6 +405,52 @@ function AttachmentChip({ attachment }: { attachment: Attachment }) {
     <div className="mt-1 inline-flex max-w-full items-center gap-2 rounded-md border border-line bg-ink-sunken px-2 py-1 text-xs text-muted" data-testid="attachment-chip">
       {attachment.thumb ? <img src={attachment.thumb} alt="" className="h-12 w-12 rounded object-cover" /> : <span aria-hidden="true">📄</span>}
       <span className="truncate">{attachment.name}</span>
+    </div>
+  );
+}
+
+function ModeSwitch({ model }: { model: ModelStatus }) {
+  const cloud = model.mode === "cloud";
+  const dot = !cloud ? "bg-seal" : model.cloud === "online" ? "bg-seal" : model.cloud === "checking" ? "bg-warn animate-pulse" : "bg-faint";
+  return (
+    <div role="group" aria-label="Where replies are written" data-testid="mode-switch" className="inline-flex h-10 items-center rounded-full border border-line p-1 text-xs">
+      {(["cloud", "local"] as const).map((mode) => (
+        <button
+          key={mode}
+          type="button"
+          data-testid={`mode-${mode}`}
+          aria-pressed={model.mode === mode}
+          onClick={() => setMode(mode)}
+          className={
+            "inline-flex h-8 items-center gap-1.5 rounded-full px-2.5 transition-colors duration-200 " +
+            (model.mode === mode ? "bg-ink-raised text-paper" : "text-faint hover:text-paper")
+          }
+        >
+          {model.mode === mode ? <span className={"h-1.5 w-1.5 rounded-full " + dot} /> : null}
+          {mode === "cloud" ? "Cloud" : "On-device"}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function ReceiptTag({ receipt }: { receipt: NonNullable<ChatMessage["receipt"]> }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="mt-2 text-xs text-faint">
+      <button type="button" data-testid="receipt" onClick={() => setOpen(!open)} className="rounded-full border border-line px-2 py-0.5 transition-colors hover:text-paper">
+        🔒 encrypted · not stored
+      </button>
+      {open ? (
+        <div data-testid="receipt-detail" className="mt-2 max-w-md rounded-lg border border-line bg-ink-sunken p-3 leading-5">
+          <p>
+            Sent {receipt.sentBytes.toLocaleString()} bytes of AES-256-GCM ciphertext to your Shadow server ({receipt.server}); received{" "}
+            {receipt.receivedBytes.toLocaleString()} encrypted bytes back.
+          </p>
+          <p className="mt-1 break-all font-mono text-[11px] text-muted">{receipt.sample}…</p>
+          <p className="mt-1">The key was made on this device for this session. The server keeps no logs and stores nothing; your copy is saved encrypted here.</p>
+        </div>
+      ) : null}
     </div>
   );
 }
