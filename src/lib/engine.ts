@@ -1,5 +1,15 @@
 import { CONTEXT_CHAR_BUDGET, MAX_NEW_TOKENS, REMOTE_REPOS, pagesLoadsFromHuggingFace } from "../config";
 import { PERSONA_PROMPT } from "../persona";
+import {
+  MODELS,
+  deviceSignature,
+  forcedCandidate,
+  parseOverrides,
+  pickFromBenchmarks,
+  threadCount,
+  upgradeCandidates,
+  type Candidate,
+} from "./chooser";
 import type { ChatMessage } from "../types";
 
 export type ModelChoice = "smart" | "fast";
@@ -23,6 +33,12 @@ export type ModelStatus = {
   /** Smart model downloading in the background while Lite answers. */
   upgrade: { label: string; loaded: number; total: number } | null;
   note: string | null;
+  /** Diagnostics for the ?debug=1 panel. */
+  repo: string;
+  dtype: string;
+  threadsInUse: number | null;
+  lastError: string | null;
+  forced: string | null;
 };
 
 type Plan = {
@@ -34,6 +50,7 @@ type Plan = {
   device: "webgpu" | "wasm";
   threads: number;
   bytes: number;
+  externalData?: boolean;
 };
 
 const CHOICE_KEY = "shadow-model-choice";
@@ -70,6 +87,11 @@ let status: ModelStatus = {
   firstTokenMs: null,
   upgrade: null,
   note: null,
+  repo: "",
+  dtype: "",
+  threadsInUse: null,
+  lastError: null,
+  forced: null,
 };
 
 let worker: Worker | null = null;
@@ -139,26 +161,60 @@ function asset(path: string): string {
   return `${import.meta.env.BASE_URL}${path.replace(/^\//, "")}`;
 }
 
-function isMobile(): boolean {
-  return /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
-}
-
+let loggedOneThread = false;
 function defaultThreads(): number {
-  if (!globalThis.crossOriginIsolated) return 1;
-  const cores = navigator.hardwareConcurrency || 1;
-  // Phones: 4 threads only on 8-core chips (enough big cores); otherwise 2. The watchdog drops to 1 if a reply stalls.
-  return Math.max(1, Math.min(isMobile() ? (cores >= 8 ? 4 : 2) : 4, cores));
+  const isolated = Boolean(globalThis.crossOriginIsolated);
+  const n = threadCount(isolated, navigator.hardwareConcurrency);
+  if (n === 1 && !loggedOneThread) {
+    loggedOneThread = true;
+    console.info(
+      isolated
+        ? "Shadow: WASM on 1 thread because this device reports 1 CPU core."
+        : `Shadow: WASM on 1 thread because the page is not cross-origin isolated (SharedArrayBuffer ${typeof SharedArrayBuffer}).`,
+    );
+  }
+  return n;
 }
 
-async function webgpuF16(): Promise<boolean> {
-  const gpu = (navigator as Navigator & { gpu?: { requestAdapter: () => Promise<{ features: Set<string> } | null> } }).gpu;
-  if (!gpu || sessionStorage.getItem("shadow-skip-webgpu") === "1") return false;
-  try {
-    const adapter = await gpu.requestAdapter();
-    return adapter != null && adapter.features.has("shader-f16");
-  } catch {
-    return false;
+export type GpuInfo = {
+  present: boolean;
+  adapter: boolean;
+  f16: boolean;
+  info: string;
+  maxBufferSize: number | null;
+  maxStorageBufferBindingSize: number | null;
+  error: string | null;
+};
+let gpuInfo: GpuInfo | null = null;
+
+type Adapter = {
+  features: Set<string>;
+  limits: { maxBufferSize: number; maxStorageBufferBindingSize: number };
+  info?: { vendor?: string; architecture?: string; device?: string; description?: string };
+};
+
+/** Probes WebGPU once: adapter, limits and shader-f16. Never throws. */
+export async function probeGpu(): Promise<GpuInfo> {
+  if (gpuInfo) return gpuInfo;
+  const gpu = (navigator as Navigator & { gpu?: { requestAdapter: () => Promise<Adapter | null> } }).gpu;
+  const result: GpuInfo = { present: Boolean(gpu), adapter: false, f16: false, info: "", maxBufferSize: null, maxStorageBufferBindingSize: null, error: null };
+  if (gpu) {
+    try {
+      const adapter = await gpu.requestAdapter();
+      if (adapter) {
+        result.adapter = true;
+        result.f16 = adapter.features.has("shader-f16");
+        const i = adapter.info ?? {};
+        result.info = [i.vendor, i.architecture, i.device, i.description].filter(Boolean).join(" / ") || "(no adapter info)";
+        result.maxBufferSize = adapter.limits.maxBufferSize;
+        result.maxStorageBufferBindingSize = adapter.limits.maxStorageBufferBindingSize;
+      } else result.error = "requestAdapter() returned null";
+    } catch (error) {
+      result.error = error instanceof Error ? error.message : String(error);
+    }
   }
+  gpuInfo = result;
+  return result;
 }
 
 async function hasLocal(dir: string): Promise<boolean> {
@@ -188,23 +244,36 @@ function fastPlan(): Plan {
 /**
  * Smart = Qwen3-0.6B in non-thinking mode. It won a 10-prompt eval against Qwen2.5-0.5B,
  * SmolLM2-360M, Granite-4.0-350M and SmolLM2-135M (2026-11-28).
+ * Middle = SmolLM2-360M q4 on multi-threaded WASM (LFM2-350M is test-only, see chooser.ts).
  */
-function smartPlan(gpu: boolean): Plan {
-  return gpu
-    ? { tier: "smart", label: "Smart", localDir: "smart", repo: SMART_REPO, dtype: "q4f16", device: "webgpu", threads: defaultThreads(), bytes: 571_000_000 }
-    : { tier: "smart", label: "Smart", localDir: "smart", repo: SMART_REPO, dtype: "int8", device: "wasm", threads: defaultThreads(), bytes: 619_000_000 };
+function planFor(c: Candidate): Plan {
+  const info = MODELS[c.model];
+  if (c.model === "smollm2-135m" && c.device === "wasm") return fastPlan();
+  return {
+    tier: info.tier === "fast" ? "fast" : "smart",
+    label: info.label,
+    localDir: info.tier === "smart" ? "smart" : `x-${c.model}`,
+    repo: info.repo,
+    dtype: c.dtype,
+    device: c.device,
+    threads: defaultThreads(),
+    bytes: info.bytes[c.dtype] ?? info.bytes[info.wasmDtype],
+    externalData: info.externalData,
+  };
 }
 
-const SMART_REPO = "onnx-community/Qwen3-0.6B-ONNX";
-/** Smart on CPU runs about 5x slower than Lite. Below this Lite speed, Smart would crawl. */
-const LITE_TPS_FOR_SMART_CPU = 16;
 const MIN_SMART_TPS = 3;
+const BENCH_KEY = "shadow-bench";
+const overrides = parseOverrides(typeof location === "undefined" ? "" : location.search);
+export function debugMode(): boolean {
+  return overrides.debug;
+}
 
 /* ---------- worker plumbing ---------- */
 type WorkerMsg =
   | { type: "progress"; loaded: number; total: number; file?: string }
   | { type: "warming" }
-  | { type: "ready"; warmTps: number | null }
+  | { type: "ready"; warmTps: number | null; threads?: number; device?: string }
   | { type: "net"; url: string }
   | { type: "chunk"; id: number; chunk: string }
   | { type: "token"; id: number; tokens: number; ms: number }
@@ -274,6 +343,7 @@ function loadOnWorker(
         arm();
         onWarm();
       } else if (msg.type === "ready") {
+        emit({ threadsInUse: msg.device === "webgpu" ? null : (msg.threads ?? null) });
         finish(null, msg.warmTps);
       } else if (msg.type === "error" && msg.stage === "load") {
         finish(new Error(msg.message));
@@ -293,6 +363,7 @@ function loadOnWorker(
       wasmMjs: `${stem}.mjs`,
       wasmBin: `${stem}.wasm`,
       warmup,
+      externalData: Boolean(plan.externalData),
     });
   });
 }
@@ -340,6 +411,8 @@ async function loadPlan(plan: Plan, warmup = true): Promise<number | null> {
     label: plan.label,
     tier: plan.tier,
     backend: plan.device === "webgpu" ? "WebGPU" : "WASM",
+    repo: plan.repo,
+    dtype: plan.dtype,
     detail: readyDetail(plan),
     progress: 100,
     downloading: false,
@@ -399,7 +472,9 @@ function cancelUpgrade() {
   if (status.upgrade) emit({ upgrade: null });
 }
 
-async function upgradeToSmart(target: Plan): Promise<void> {
+type Outcome = "ok" | "slow" | "fail" | "cancel" | "nospace";
+
+async function upgradeToSmart(target: Plan, minTps = MIN_SMART_TPS): Promise<{ outcome: Outcome; tps: number | null }> {
   let plan = target;
   const seq = ++upgradeSeq;
   const local = await hasLocal(plan.localDir);
@@ -408,7 +483,7 @@ async function upgradeToSmart(target: Plan): Promise<void> {
     const free = await freeBytes();
     if (free != null && free < plan.bytes * 1.15) {
       emit({ note: "This device doesn't have enough free storage for Smart, so Shadow is using Lite." });
-      return;
+      return { outcome: "nospace", tps: null };
     }
   }
   const bus: Bus = new Set();
@@ -430,29 +505,29 @@ async function upgradeToSmart(target: Plan): Promise<void> {
       () => undefined,
     );
   } catch (error) {
-    if (seq !== upgradeSeq) return;
-    console.warn("Shadow: Smart did not load, staying on Lite", error);
+    if (seq !== upgradeSeq) return { outcome: "cancel", tps: null };
+    console.warn(`Shadow: ${plan.label} (${plan.device} ${plan.dtype}) did not load`, error);
     w.terminate();
     upgradeWorker = null;
-    if (plan.device === "webgpu") sessionStorage.setItem("shadow-skip-webgpu", "1");
-    emit({ upgrade: null, note: "Smart isn't available on this device, so Shadow is using Lite." });
-    return;
+    emit({ upgrade: null, lastError: `${plan.label} ${plan.device} ${plan.dtype}: ${error instanceof Error ? error.message : String(error)}` });
+    return { outcome: "fail", tps: null };
   }
   if (seq !== upgradeSeq) {
     w.terminate();
-    return;
+    return { outcome: "cancel", tps };
   }
-  if (tps != null && tps < MIN_SMART_TPS) {
+  console.info(`Shadow: benchmark ${plan.label} ${plan.device} ${plan.dtype} = ${tps == null ? "?" : tps.toFixed(1)} tok/s (need ${minTps})`);
+  if (tps == null || tps < minTps) {
     w.terminate();
     upgradeWorker = null;
-    emit({ upgrade: null, note: "Running Lite for best speed on this device." });
-    return;
+    emit({ upgrade: null });
+    return { outcome: "slow", tps };
   }
   // Swap once no reply is running.
   while (busy) await new Promise((resolve) => setTimeout(resolve, 300));
   if (seq !== upgradeSeq) {
     w.terminate();
-    return;
+    return { outcome: "cancel", tps };
   }
   worker?.terminate();
   worker = w;
@@ -469,6 +544,8 @@ async function upgradeToSmart(target: Plan): Promise<void> {
     label: plan.label,
     tier: plan.tier,
     backend: plan.device === "webgpu" ? "WebGPU" : "WASM",
+    repo: plan.repo,
+    dtype: plan.dtype,
     detail: readyDetail(plan),
     upgrade: null,
     note: null,
@@ -476,6 +553,46 @@ async function upgradeToSmart(target: Plan): Promise<void> {
     tokensPerSec: null,
     firstTokenMs: null,
   });
+  return { outcome: "ok", tps };
+}
+
+function readBench(sig: string): { model: string; device: string; dtype: string } | null | undefined {
+  try {
+    const saved = JSON.parse(localStorage.getItem(BENCH_KEY) || "null");
+    if (!saved || saved.sig !== sig) return undefined;
+    return saved.pick;
+  } catch {
+    return undefined;
+  }
+}
+
+function saveBench(sig: string, pick: Candidate | null, results: string[]) {
+  try {
+    localStorage.setItem(BENCH_KEY, JSON.stringify({ sig, pick: pick && { model: pick.model, device: pick.device, dtype: pick.dtype }, results, at: Date.now() }));
+  } catch {
+    /* private mode */
+  }
+}
+
+/** ?force= / ?model=: load exactly this, no speed check, no fallback. Errors go to the screen and debug panel. */
+async function runForced(c: Candidate): Promise<void> {
+  const plan = planFor(c);
+  const tag = `${c.model} ${c.device} ${c.dtype}`;
+  emit({ forced: tag, repo: plan.repo, dtype: plan.dtype });
+  console.info(`Shadow: forced ${tag} (threads ${plan.threads})`);
+  const gpu = await probeGpu();
+  if (c.device === "webgpu" && !gpu.adapter) {
+    const message = `No WebGPU adapter${gpu.error ? `: ${gpu.error}` : gpu.present ? "" : " (navigator.gpu missing)"}`;
+    emit({ phase: "error", error: `Forced ${tag} failed: ${message}`, lastError: message, detail: "The model did not load", progress: null, downloading: false });
+    return;
+  }
+  try {
+    await loadPlan(plan);
+  } catch (error) {
+    killWorker();
+    const message = error instanceof Error ? error.message : String(error);
+    emit({ phase: "error", error: `Forced ${tag} failed: ${message}`, lastError: message, detail: "The model did not load", progress: null, downloading: false });
+  }
 }
 
 async function runLoad(): Promise<void> {
@@ -486,18 +603,31 @@ async function runLoad(): Promise<void> {
   }
   cancelUpgrade();
   emit({ note: null });
+  const gpu = await probeGpu();
+  const forced = forcedCandidate(overrides, gpu.adapter ? gpu.f16 : null);
+  if (forced) return runForced(forced);
   const choice = status.choice;
-  const gpu = choice === "smart" && (await webgpuF16());
-  const smart = smartPlan(gpu);
-  // If Smart is already downloaded and the GPU path is available, start it directly.
-  if (choice === "smart" && gpu && (await isCached(smart))) {
-    try {
-      await loadPlan(smart);
-      return;
-    } catch (error) {
-      console.warn("Shadow: cached Smart failed, using Lite", error);
-      killWorker();
-      sessionStorage.setItem("shadow-skip-webgpu", "1");
+  const sig = deviceSignature({
+    cores: navigator.hardwareConcurrency,
+    memory: (navigator as Navigator & { deviceMemory?: number }).deviceMemory,
+    gpu: gpu.adapter ? gpu.info : "",
+    f16: gpu.f16,
+    isolated: Boolean(globalThis.crossOriginIsolated),
+  });
+  const saved = choice === "smart" ? readBench(sig) : undefined;
+  // A benchmarked GPU pick that is already downloaded starts directly.
+  if (saved && saved.device === "webgpu" && sessionStorage.getItem("shadow-skip-webgpu") !== "1") {
+    const plan = planFor({ ...(saved as Candidate), minTps: 0 });
+    if (await isCached(plan)) {
+      try {
+        await loadPlan(plan);
+        return;
+      } catch (error) {
+        console.warn("Shadow: cached GPU model failed, using Lite", error);
+        emit({ lastError: error instanceof Error ? error.message : String(error) });
+        killWorker();
+        sessionStorage.setItem("shadow-skip-webgpu", "1");
+      }
     }
   }
   // Lite first: small, quick, and it measures how fast this device is.
@@ -507,17 +637,49 @@ async function runLoad(): Promise<void> {
     liteTps = await loadPlan(lite);
   } catch (error) {
     killWorker();
-    if (lite.threads > 1) liteTps = await loadPlan({ ...lite, threads: 1 });
-    else throw error;
+    if (lite.threads > 1) {
+      console.info("Shadow: WASM falling back to 1 thread because Lite failed to load multi-threaded", error);
+      liteTps = await loadPlan({ ...lite, threads: 1 });
+    } else throw error;
   }
   if (choice !== "smart") return;
-  const forced = Number(debugFlags().liteTps || 0);
-  if (forced > 0) liteTps = forced;
-  if (!gpu && (liteTps == null || liteTps < LITE_TPS_FOR_SMART_CPU)) {
-    emit({ note: "Running Lite for best speed on this device." });
+  const flagTps = Number(debugFlags().liteTps || 0);
+  if (flagTps > 0) liteTps = flagTps;
+  if (saved !== undefined && !debugFlags().liteTps) {
+    if (saved == null) {
+      emit({ note: "Running Lite for best speed on this device." });
+      return;
+    }
+    const target = { ...(saved as Candidate), minTps: 0 };
+    if (target.device === "webgpu" && sessionStorage.getItem("shadow-skip-webgpu") === "1") return;
+    const { outcome } = await upgradeToSmart(planFor(target), MIN_SMART_TPS);
+    if (outcome === "fail") emit({ note: "The faster model isn't available right now, so Shadow is using Lite." });
     return;
   }
-  void upgradeToSmart(smart);
+  // First run on this device: benchmark each option once, best first, and remember the winner.
+  const candidates = upgradeCandidates({
+    gpu: gpu.adapter,
+    f16: gpu.f16,
+    threads: lite.threads,
+    liteTps,
+    skipGpu: sessionStorage.getItem("shadow-skip-webgpu") === "1",
+  });
+  const measured: (number | null)[] = [];
+  const results: string[] = [`lite ${liteTps == null ? "?" : liteTps.toFixed(1)}`];
+  for (const c of candidates) {
+    if (c.onlyIfPrevFailed && measured.length > 0 && measured[measured.length - 1] !== null) {
+      measured.push(null);
+      continue;
+    }
+    const { outcome, tps } = await upgradeToSmart(planFor(c), c.minTps);
+    if (outcome === "cancel" || outcome === "nospace") return;
+    measured.push(outcome === "fail" ? null : tps);
+    results.push(`${c.model} ${c.device} ${c.dtype} ${outcome} ${tps == null ? "?" : tps.toFixed(1)}`);
+    if (outcome === "ok") break;
+  }
+  const pick = pickFromBenchmarks(candidates.slice(0, measured.length), measured);
+  saveBench(sig, pick, results);
+  if (!pick) emit({ note: "Running Lite for best speed on this device." });
 }
 
 function friendlyLoadError(message: string): string {
@@ -798,6 +960,13 @@ export async function generateReply(
     } catch (error) {
       const plan = current;
       if (!plan) throw error;
+      if (status.forced) {
+        const message = error instanceof Error ? error.message : String(error);
+        killWorker();
+        loadPromise = null;
+        emit({ phase: "error", error: `Forced ${status.forced} reply failed: ${message}`, lastError: message, progress: null });
+        throw error;
+      }
       const stuck = error instanceof StuckError;
       console.warn("Shadow: reply failed, recovering", error);
       killWorker();
@@ -806,10 +975,12 @@ export async function generateReply(
         sessionStorage.setItem("shadow-skip-webgpu", "1");
         next = fastPlan();
       } else if (stuck && plan.threads > 1) {
+        console.info(`Shadow: WASM falling back to 1 thread because a reply stalled on ${plan.threads} threads`);
         next = { ...plan, threads: 1 };
       } else if (plan.tier === "smart") {
         next = fastPlan();
       } else {
+        if (plan.threads > 1) console.info("Shadow: WASM falling back to 1 thread because a reply failed", error);
         next = { ...plan, threads: 1 };
       }
       emit({ phase: "loading", detail: "Restarting the model…", fallback: next.tier !== plan.tier });

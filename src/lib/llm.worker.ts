@@ -27,6 +27,7 @@ type LoadMsg = {
   wasmMjs: string;
   wasmBin: string;
   warmup: boolean;
+  externalData?: boolean;
 };
 type GenerateMsg = {
   type: "generate";
@@ -90,14 +91,15 @@ async function load(msg: LoadMsg) {
     ...options,
     dtype: msg.dtype as DataType,
     device: msg.device,
-  });
+    ...(msg.externalData ? { use_external_data_format: true } : {}),
+  } as never);
   let warmTps: number | null = null;
   if (msg.warmup) {
     ctx.postMessage({ type: "warming" });
     const result = await run([{ role: "user", content: "Say hi." }], 8, false, 0, null);
     warmTps = result.tokens > 1 ? (result.tokens - 1) / Math.max(0.001, (result.ms - result.firstMs) / 1000) : null;
   }
-  ctx.postMessage({ type: "ready", warmTps });
+  ctx.postMessage({ type: "ready", warmTps, threads: wasm?.numThreads ?? null, device: msg.device });
 }
 
 function encode(messages: { role: string; content: string }[]) {

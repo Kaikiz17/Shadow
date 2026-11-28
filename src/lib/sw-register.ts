@@ -16,6 +16,14 @@ export async function ensureServiceWorker(): Promise<void> {
       location.reload();
       await new Promise(() => undefined);
     }
+    // Controlled but not isolated (e.g. page came from the HTTP cache): one reload fixes it.
+    if (navigator.serviceWorker.controller && !globalThis.crossOriginIsolated && sessionStorage.getItem(`${FLAG}-coi`) !== "1") {
+      sessionStorage.setItem(`${FLAG}-coi`, "1");
+      console.info("Shadow: reloading once to enable cross-origin isolation (multi-threaded WASM)");
+      location.reload();
+      await new Promise(() => undefined);
+    }
+    if (!globalThis.crossOriginIsolated) console.info("Shadow: not cross-origin isolated yet; WASM uses 1 thread until the next open");
   } catch (error) {
     console.error("Service worker registration failed", error);
   }
