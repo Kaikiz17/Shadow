@@ -1,10 +1,11 @@
 import { useEffect, useState } from "react";
-import { getModelStatus, startModel, subscribeModel, type ModelStatus } from "./lib/engine";
+import { debugMode, getModelStatus, startModel, subscribeModel, type ModelStatus } from "./lib/engine";
 import { useKeyboardInset, useNet, useNow } from "./hooks/useRuntime";
 import { useVault } from "./hooks/useVault";
 import { ChatScreen } from "./components/ChatScreen";
 import { MonitorDialog, SettingsDialog } from "./components/Dialogs";
 import { LockScreen } from "./components/LockScreen";
+import { DebugPanel } from "./components/DebugPanel";
 
 export function App() {
   const vault = useVault();
@@ -61,6 +62,7 @@ export function App() {
       ) : null}
       <MonitorDialog open={panel === "monitor"} onOpenChange={(open) => setPanel(open ? "monitor" : null)} net={net} />
       <SettingsDialog open={panel === "settings"} onOpenChange={(open) => setPanel(open ? "settings" : null)} model={model} />
+      {debugMode() && <DebugPanel />}
     </>
   );
 }
