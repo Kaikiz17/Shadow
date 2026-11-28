@@ -714,6 +714,47 @@ async function ensureWorker(): Promise<void> {
  * Questions about Shadow itself get a fixed, true answer. Small models will happily claim
  * they "send data" or invent a backstory, which is the one thing a privacy demo cannot get wrong.
  */
+const NUMBER_WORDS: Record<string, number> = { zero: 0, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12, twenty: 20, thirty: 30, forty: 40, fifty: 50, hundred: 100 };
+
+function fmt(n: number): string {
+  return Number.isInteger(n) ? n.toLocaleString("en-US") : String(Math.round(n * 1e6) / 1e6);
+}
+
+/** Exact answers for simple arithmetic and percentages; small models get these wrong. */
+export function calculatorAnswer(text: string): string | null {
+  let q = text.toLowerCase().replace(/,(?=\d{3})/g, "").replace(/[?!]+$/g, "").trim();
+  if (q.length > 80) return null;
+  q = q.replace(/\b(what's|what is|whats|calculate|compute|how much is|tell me|solve)\b/g, " ").replace(/\s+/g, " ").trim();
+  q = q.replace(/\b(zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|twenty|thirty|forty|fifty|hundred)\b/g, (w) => String(NUMBER_WORDS[w]));
+  const num = "(-?\\d+(?:\\.\\d+)?)";
+  let m = q.match(new RegExp(`^${num}\\s*%\\s*of\\s*${num}$`));
+  if (m) return `${fmt((Number(m[1]) / 100) * Number(m[2]))}`;
+  m = q.match(new RegExp(`^${num}\\s*percent of\\s*${num}$`));
+  if (m) return `${fmt((Number(m[1]) / 100) * Number(m[2]))}`;
+  m = q.match(new RegExp(`^${num}\\s*(\\+|-|x|\\*|×|/|÷|plus|minus|times|multiplied by|divided by|over)\\s*${num}$`));
+  if (!m) return null;
+  const a = Number(m[1]);
+  const b = Number(m[3]);
+  const op = m[2];
+  let r: number;
+  if (op === "+" || op === "plus") r = a + b;
+  else if (op === "-" || op === "minus") r = a - b;
+  else if (op === "/" || op === "÷" || op === "divided by" || op === "over") {
+    if (b === 0) return "Division by zero isn't defined.";
+    r = a / b;
+  } else r = a * b;
+  return fmt(r);
+}
+
+/** Fixed replies for greetings and thanks. */
+export function smallTalkAnswer(text: string): string | null {
+  const q = text.toLowerCase().replace(/[^a-z' ]+/g, " ").replace(/\s+/g, " ").trim();
+  if (/^(hi|hey|hello|hiya|yo|sup|good (morning|afternoon|evening)|hey there|hi there|hello there)( shadow)?$/.test(q)) return "Hi! How can I help?";
+  if (/^(thanks|thank you|thx|ty|thanks a lot|thank you so much|cheers|appreciate it)( shadow)?$/.test(q)) return "You're welcome!";
+  if (/^(bye|goodbye|good night|goodnight|see you|see ya|cya)( shadow)?$/.test(q)) return "Bye! I'm here whenever you need me.";
+  return null;
+}
+
 export function aboutShadowAnswer(text: string): string | null {
   const q = text.toLowerCase().replace(/[^a-z0-9' ]+/g, " ").replace(/\s+/g, " ").trim();
   if (q.length > 120) return null;
@@ -740,7 +781,10 @@ export async function generateReply(
 ): Promise<GenResult> {
   if (busy) throw new Error("Shadow is still answering.");
   const lastUser = messages[messages.length - 1];
-  const fixed = lastUser?.role === "user" && !lastUser.attachment ? aboutShadowAnswer(lastUser.content) : null;
+  const fixed =
+    lastUser?.role === "user" && !lastUser.attachment
+      ? (aboutShadowAnswer(lastUser.content) ?? smallTalkAnswer(lastUser.content) ?? calculatorAnswer(lastUser.content))
+      : null;
   if (fixed) {
     onText(fixed);
     return { text: fixed, tokens: 0, tokensPerSec: status.tokensPerSec ?? 0 };
