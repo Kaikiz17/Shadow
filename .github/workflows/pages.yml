@@ -40,6 +40,7 @@ jobs:
           # Project site: https://kaikiz17.github.io/Shadow/
           VITE_BASE: /Shadow/
           VITE_MODEL_SOURCE: huggingface
+          VITE_WAKE_ORIGIN: https://shadow-wake.jenovo32.workers.dev
           # Set this to your Hugging Face model id after you publish a fine-tune.
           # Leave it empty to keep the public Qwen2.5-0.5B base weights.
           VITE_FINETUNED_REPO: ""
