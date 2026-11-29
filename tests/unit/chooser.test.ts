@@ -56,3 +56,16 @@ describe("cloudHistory", () => {
     expect(cloudHistory([{ id: "a", role: "user", content: "x" }, { id: "b", role: "user", content: "y" }])).toEqual([{ role: "user", content: "x\n\ny" }]);
   });
 });
+
+  it("includes a compressed picture on a user turn and does not invent vision text", () => {
+    const jpeg = "data:image/jpeg;base64,aaaa";
+    const h = cloudHistory([
+      { id: "1", role: "user", content: "What is in this picture?", attachment: { name: "shot.jpg", kind: "image", image: jpeg, thumb: jpeg } },
+    ]);
+    expect(h).toHaveLength(1);
+    expect(h[0].role).toBe("user");
+    expect(h[0].content).toEqual([
+      { type: "text", text: "What is in this picture?" },
+      { type: "image_url", image_url: { url: jpeg } },
+    ]);
+  });

@@ -180,11 +180,13 @@ export class CloudError extends Error {
 
 /** Streams an encrypted reply. Rejects with CloudError; `partial` tells whether some text already arrived. */
 export async function cloudReply(
-  messages: { role: string; content: string }[],
+  messages: { role: string; content: string | unknown }[],
   onText: (chunk: string) => void,
   signal: AbortSignal,
 ): Promise<{ text: string; tokens: number; receipt: Receipt }> {
   if (!endpoint) throw new CloudError("Cloud is not connected.", false);
+  const hasImage = messages.some((message) => Array.isArray(message.content) && message.content.some((part) => part && typeof part === "object" && (part as { type?: string }).type === "image_url"));
+  const firstMs = hasImage ? 60_000 : FIRST_MS;
   const s = await getSession();
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const plain = new TextEncoder().encode(JSON.stringify({ ts: Date.now(), messages, max_tokens: 1024 }));
@@ -206,7 +208,7 @@ export async function cloudReply(
     }
     if (!response.ok || !response.body) throw new CloudError(`Cloud error ${response.status}`, false);
     clearTimeout(timer);
-    timer = setTimeout(abort, FIRST_MS);
+    timer = setTimeout(abort, firstMs);
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";

@@ -11,6 +11,7 @@ import {
   upgradeCandidates,
   type Candidate,
 } from "./chooser";
+import { imageDataUrl } from "./files";
 import type { ChatMessage } from "../types";
 
 export type ModelChoice = "smart" | "fast";
@@ -811,7 +812,9 @@ const MAX_HISTORY_REPLY_CHARS = 400;
 export function messageForModel(message: ChatMessage): string {
   const file = message.attachment;
   if (file?.kind === "image") {
-    return `${message.content}\n\n(The user attached a picture named "${file.name}". You cannot see pictures, so say that briefly and offer to help if they describe it.)`;
+    // Local (on-device) models cannot see pictures. The cloud path uses cloudHistory instead.
+    const text = message.content.trim() || "What is in this picture?";
+    return `${text}\n\n(The user attached a picture named "${file.name}". You cannot see pictures, so say that briefly and offer to help if they describe it.)`;
   }
   if (!file || file.kind !== "text" || !file.text) return message.content;
   const question = message.content || "Summarise this file in a few sentences.";
@@ -1002,19 +1005,38 @@ export function aboutShadowAnswer(text: string): string | null {
   return null;
 }
 
+export type CloudContent =
+  | string
+  | Array<{ type: "text"; text: string } | { type: "image_url"; image_url: { url: string } }>;
+
+function contentSize(content: CloudContent): number {
+  if (typeof content === "string") return content.length;
+  return content.reduce((n, part) => n + (part.type === "text" ? part.text.length : part.image_url.url.length), 0);
+}
+
 /** Last turns for the cloud model: strictly alternating user/assistant, starting with a user turn (Mistral's template requires it). */
-export function cloudHistory(messages: ChatMessage[], max = 16): { role: "user" | "assistant"; content: string }[] {
-  const out: { role: "user" | "assistant"; content: string }[] = [];
+export function cloudHistory(messages: ChatMessage[], max = 16): { role: "user" | "assistant"; content: CloudContent }[] {
+  const out: { role: "user" | "assistant"; content: CloudContent }[] = [];
   for (const m of messages) {
-    const content = messageForModel(m).trim();
-    if (!content) continue;
+    const picture = m.role === "user" ? imageDataUrl(m.attachment) : null;
+    const text = picture ? (m.content.trim() || "What is in this picture?") : messageForModel(m).trim();
+    if (!text && !picture) continue;
+    const content: CloudContent = picture
+      ? [
+          { type: "text", text },
+          { type: "image_url", image_url: { url: picture } },
+        ]
+      : text;
     const last = out[out.length - 1];
-    if (last && last.role === m.role) last.content += `\n\n${content}`;
-    else out.push({ role: m.role, content });
+    if (last && last.role === m.role && typeof last.content === "string" && typeof content === "string") {
+      last.content += `\n\n${content}`;
+    } else {
+      out.push({ role: m.role, content });
+    }
   }
   let tail = out.slice(-max);
-  // Stay well inside the server's 8k-token context.
-  while (tail.length > 1 && tail.reduce((n, m) => n + m.content.length, 0) > 20_000) tail = tail.slice(1);
+  // Stay well inside the server's context; images are already compressed on the device.
+  while (tail.length > 1 && tail.reduce((n, m) => n + contentSize(m.content), 0) > 1_800_000) tail = tail.slice(1);
   while (tail.length && tail[0].role !== "user") tail = tail.slice(1);
   return tail;
 }

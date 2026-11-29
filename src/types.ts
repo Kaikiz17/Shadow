@@ -15,8 +15,10 @@ export type Attachment = {
   /** Text read on this device, already cut to fit the model's context. */
   text?: string;
   truncated?: boolean;
-  /** Small data: URL preview for images. */
+  /** Small preview shown in the chat bubble. */
   thumb?: string;
+  /** Compressed JPEG data URL sent with an encrypted request; not stored on the server. */
+  image?: string;
 };
 
 export type ChatMeta = {

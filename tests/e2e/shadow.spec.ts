@@ -148,3 +148,64 @@ test("encrypted reply from the live instance, desktop and mobile", async ({ page
   const pageErrors = errors.filter((line) => !/Failed to load resource|net::ERR|blocked by CORS policy|Content Security Policy|Refused to connect/.test(line));
   expect(pageErrors).toEqual([]);
 });
+
+test("image attach shows a thumbnail and the privacy note, desktop and mobile", async ({ page }) => {
+  const errors: string[] = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  page.on("console", (msg) => {
+    if (msg.type() === "error") errors.push(msg.text());
+  });
+  await page.goto("/");
+  await createVault(page);
+
+  await expect(page.getByTestId("attach-image")).toBeVisible();
+  await expect(page.getByTestId("attach")).toBeVisible();
+  await page.getByTestId("image-input").setInputFiles("tests/e2e/fixtures/aurora17.jpg");
+  await expect(page.getByTestId("pending-attachment")).toBeVisible();
+  await expect(page.getByTestId("attachment-chip")).toContainText(/aurora17/i);
+  await expect(page.getByTestId("pending-attachment").locator("img")).toBeVisible();
+  await expect(page.getByText("This photo is sent encrypted, and is not stored.")).toBeVisible();
+  expect(await visibleText(page)).not.toMatch(FORBIDDEN);
+  await page.screenshot({ path: "/workspace/shadow-shots/attach-desktop.png", fullPage: true });
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.getByTestId("attach-image")).toBeVisible();
+  await expect(page.getByTestId("pending-attachment").locator("img")).toBeVisible();
+  await expect(page.getByTestId("composer")).toBeVisible();
+  await page.screenshot({ path: "/workspace/shadow-shots/attach-mobile.png", fullPage: true });
+
+  const pageErrors = errors.filter((line) => !/Failed to load resource|net::ERR|blocked by CORS policy|Content Security Policy|Refused to connect|Fetch API cannot load/.test(line));
+  expect(pageErrors).toEqual([]);
+});
+
+test("live vision: upload a photo and ask what is in it", async ({ page, baseURL }) => {
+  const livePages = Boolean(baseURL?.includes("kaikiz17.github.io"));
+  const liveLocal = process.env.SHADOW_LIVE_IMAGE === "1";
+  test.skip(!livePages && !liveLocal, "Live vision needs the GitHub Pages origin or SHADOW_LIVE_IMAGE=1");
+  const errors: string[] = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  await page.goto(livePages ? "/Shadow/" : "/");
+  await createVault(page);
+  await expect(page.getByTestId("model-name")).toHaveText("Shadow", { timeout: 20_000 });
+  await page.getByTestId("image-input").setInputFiles("tests/e2e/fixtures/aurora17.jpg");
+  await expect(page.getByTestId("pending-attachment").locator("img")).toBeVisible();
+  await page.getByTestId("composer").fill("What's in this picture? Describe the colors, shapes, and any text you can read.");
+  await page.getByTestId("send").click();
+  await expect(page.getByTestId("receipt")).toBeVisible({ timeout: 90_000 });
+  await expect(page.getByTestId("typing")).toHaveCount(0);
+  const reply = await page.getByTestId("assistant-message").last().innerText();
+  expect(reply).toMatch(/aurora[- ]?17/i);
+  expect(reply).toMatch(/yellow/i);
+  expect(reply).toMatch(/blue/i);
+  await expect(page.getByTestId("user-message").last().getByTestId("attachment-chip").locator("img")).toBeVisible();
+  await expect(page.getByTestId("receipt")).toContainText("Encrypted · not stored");
+  expect(await visibleText(page)).not.toMatch(FORBIDDEN);
+  await page.screenshot({ path: "/workspace/shadow-shots/live-image-desktop.png", fullPage: true });
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.getByTestId("assistant-message").last()).toBeVisible();
+  await page.screenshot({ path: "/workspace/shadow-shots/live-image-mobile.png", fullPage: true });
+
+  const pageErrors = errors.filter((line) => !/Failed to load resource|net::ERR|blocked by CORS policy|Content Security Policy|Refused to connect/.test(line));
+  expect(pageErrors).toEqual([]);
+});

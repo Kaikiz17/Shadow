@@ -145,7 +145,7 @@ export function SettingsDialog({
               <section>
                 <h2 className="font-medium text-paper">Files and photos</h2>
                 <p className="text-muted">
-                  Attach a text or code file and ask about it. Pictures stay on this device; Shadow doesn't interpret images yet.
+                  Attach a photo, or a text or code file, and ask about it.
                 </p>
               </section>
               <section>

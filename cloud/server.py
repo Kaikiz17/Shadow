@@ -115,6 +115,51 @@ async def options(request):
         return web.Response(status=403)
     return cors(request, web.Response(status=204))
 
+
+IMAGE_PREFIXES = ("data:image/jpeg;base64,", "data:image/png;base64,", "data:image/webp;base64,")
+MAX_IMAGE_CHARS = 2_000_000
+
+def content_size(content):
+    if isinstance(content, str):
+        return len(content)
+    return sum(len(p.get("text") or "") + len((p.get("image_url") or {}).get("url") or "") for p in content)
+
+def normalize_messages(raw):
+    """Accepts string or OpenAI-style multimodal content. Never logs or writes image bytes."""
+    out = []
+    for m in (raw or [])[-24:]:
+        role = m.get("role")
+        if role not in ("system", "user", "assistant"):
+            continue
+        content = m.get("content")
+        if isinstance(content, list):
+            parts = []
+            for p in content:
+                if not isinstance(p, dict):
+                    continue
+                typ = p.get("type")
+                if typ == "text":
+                    text = str(p.get("text") or "")[:24000]
+                    if text:
+                        parts.append({"type": "text", "text": text})
+                elif typ == "image_url":
+                    iu = p.get("image_url")
+                    url = iu.get("url") if isinstance(iu, dict) else iu
+                    url = str(url or "")
+                    if url.startswith(IMAGE_PREFIXES) and len(url) <= MAX_IMAGE_CHARS:
+                        parts.append({"type": "image_url", "image_url": {"url": url}})
+            if parts:
+                out.append({"role": role, "content": parts})
+        else:
+            text = str(content or "")[:24000]
+            if text:
+                out.append({"role": role, "content": text})
+    while len(out) > 1 and sum(content_size(m["content"]) for m in out) > 2_400_000:
+        out.pop(0)
+    while out and out[0]["role"] != "user" and out[0]["role"] != "system":
+        out.pop(0)
+    return out
+
 async def chat(request):
     global last_activity
     origin = request.headers.get("Origin", "")
@@ -129,8 +174,10 @@ async def chat(request):
         req = json.loads(plain)
         if abs(time.time() * 1000 - float(req["ts"])) > 300_000:
             raise ValueError("stale")
-        messages = [{"role": m["role"], "content": str(m["content"])[:24000]} for m in req["messages"]][-24:]
-        if sum(len(m["content"]) for m in messages) > 48000:
+        messages = normalize_messages(req.get("messages"))
+        if not messages:
+            raise ValueError("empty")
+        if sum(content_size(m["content"]) for m in messages) > 2_400_000:
             raise ValueError("too long")
         max_tokens = max(16, min(int(req.get("max_tokens", 1024)), 2048))
     except Exception:
@@ -149,7 +196,7 @@ async def chat(request):
         payload = {"messages": messages, "stream": True, "max_tokens": max_tokens, "temperature": TEMP, "top_p": 0.95,
                    "chat_template_kwargs": {"enable_thinking": False}}
         try:
-            async with ClientSession(timeout=ClientTimeout(total=600, sock_read=60)) as s:
+            async with ClientSession(timeout=ClientTimeout(total=600, sock_read=90)) as s:
                 async with s.post(LLAMA, json=payload) as r:
                     if r.status != 200:
                         await send({"error": f"model error {r.status}"})
@@ -209,7 +256,7 @@ async def watchdog(app):
                 await asyncio.sleep(120)
     app["wd"] = asyncio.create_task(loop())
 
-app = web.Application(client_max_size=2 * 1024 * 1024)
+app = web.Application(client_max_size=4 * 1024 * 1024)
 app.router.add_get("/health", health)
 app.router.add_route("OPTIONS", "/{tail:.*}", options)
 app.router.add_post("/chat", chat)
