@@ -37,6 +37,8 @@ export function ChatScreen(props: Props) {
   const [sendError, setSendError] = useState<string | null>(null);
   const [attachment, setAttachment] = useState<Attachment | null>(null);
   const [lastFailed, setLastFailed] = useState<{ text: string; attachment: Attachment | null } | null>(null);
+  /** The failed send was only waiting for Shadow to start: resend it by itself once ready. */
+  const [pendingWake, setPendingWake] = useState<{ drop: string[] } | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
@@ -57,10 +59,35 @@ export function ChatScreen(props: Props) {
   const localReady = local && props.model.phase === "ready";
   const ready = cloudReady || localReady || (!local && !props.tombstone);
   const waking = !cloudReady && !localReady && !local;
+  const starting = waking && props.model.cloud === "waking";
+  const couldNotStart = waking && props.model.cloud === "unavailable";
+  const wasStarting = useRef(false);
+
+  // Ready after a start: resend a message that was waiting, and (only if already allowed) notify.
+  useEffect(() => {
+    if (starting) wasStarting.current = true;
+    if (!cloudReady) return;
+    if (wasStarting.current) {
+      wasStarting.current = false;
+      try {
+        if (typeof Notification !== "undefined" && Notification.permission === "granted" && document.visibilityState === "hidden") {
+          new Notification("Shadow is ready", { body: generating || pendingWake ? "Your message is being answered." : "You can send a message now." });
+        }
+      } catch {
+        /* notifications unavailable */
+      }
+    }
+    if (pendingWake && lastFailed && !generating) {
+      const drop = pendingWake.drop;
+      setPendingWake(null);
+      void send({ ...lastFailed, drop });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cloudReady, starting, pendingWake, lastFailed, generating]);
   const remaining =
     props.active?.expiresAt != null ? formatRemaining(props.active.expiresAt - props.now) : null;
 
-  async function send(retry?: { text: string; attachment: Attachment | null }) {
+  async function send(retry?: { text: string; attachment: Attachment | null; drop?: string[] }) {
     const text = retry ? retry.text : draft.trim();
     const file = retry ? retry.attachment : attachment;
     const chat = props.active;
@@ -71,13 +98,15 @@ export function ChatScreen(props: Props) {
     }
     setSendError(null);
     setLastFailed(null);
+    setPendingWake(null);
     const user: ChatMessage = { id: crypto.randomUUID(), role: "user", content: text };
     if (file) {
       user.attachment = file;
       if (file.kind === "image" && !text) user.content = "What is in this picture?";
     }
     const assistant = { id: crypto.randomUUID(), role: "assistant" as const, content: "" };
-    const seeded = [...props.messages, user, assistant];
+    const base = retry?.drop ? props.messages.filter((message) => !retry.drop?.includes(message.id)) : props.messages;
+    const seeded = [...base, user, assistant];
     setGenerating(true);
     await props.onSave(chat.id, seeded, true);
     try {
@@ -105,6 +134,7 @@ export function ChatScreen(props: Props) {
       const message = friendlyReplyError(error);
       setSendError(message);
       setLastFailed({ text, attachment: file ?? null });
+      if (error instanceof Error && /^(waking|unavailable)$/.test(error.message)) setPendingWake({ drop: [user.id, assistant.id] });
       assistant.content = assistant.content.trim() || message;
       await props.onSave(
         chat.id,
@@ -170,12 +200,12 @@ export function ChatScreen(props: Props) {
           <div className="flex flex-wrap items-center gap-3 border-b border-line px-4 py-3" data-testid="stats">
             <div className="min-w-0 w-full flex-1 sm:w-auto">
               <p className={"text-sm text-paper " + (waking ? "leading-5" : "truncate")} data-testid="model-name">
-                {waking ? "Shadow is waking up — one moment" : "Shadow"}
+                {starting ? "Shadow is starting up — one moment" : couldNotStart ? "Shadow couldn't start right now" : waking ? "Shadow is waking up — one moment" : "Shadow"}
               </p>
-              <p className="text-xs text-faint tabular-nums" data-testid="status-line">
-                {cloudReady ? "Encrypted · not stored" : waking ? "Try sending a message" : localReady ? "On this device" : props.model.phase === "error" ? "Not ready" : "Getting ready"}
+              <p className="text-xs text-faint tabular-nums" data-testid="status-line" aria-live="polite">
+                {cloudReady ? "Encrypted · not stored" : starting ? (generating ? "Your message will be answered as soon as it's ready" : "Usually ready in 2–3 minutes. You can type now") : couldNotStart ? "Try again in a few minutes" : waking ? "Try sending a message" : localReady ? "On this device" : props.model.phase === "error" ? "Not ready" : "Getting ready"}
               </p>
-              {waking ? (
+              {waking && !couldNotStart ? (
                 <div className="shadow-wake-bar mt-2 max-w-xs" data-testid="asleep-state" aria-hidden="true">
                   <span />
                 </div>
@@ -268,7 +298,7 @@ export function ChatScreen(props: Props) {
             ) : null}
             {sendError ? (
               <div className="mx-auto mb-2 flex max-w-2xl items-center gap-3">
-                <p className="flex-1 text-sm text-danger" data-testid="send-error">{sendError}</p>
+                <p className={"flex-1 text-sm " + (pendingWake && !couldNotStart ? "text-muted" : "text-danger")} data-testid="send-error">{sendError}</p>
                 {lastFailed && ready ? (
                   <Button size="sm" variant="outline" data-testid="send-retry" onClick={() => void send(lastFailed)}>
                     Try again
@@ -413,7 +443,7 @@ function AttachmentChip({ attachment }: { attachment: Attachment }) {
 
 function ModeSwitch({ model }: { model: ModelStatus }) {
   const cloud = model.mode === "cloud";
-  const dot = !cloud ? "bg-seal" : model.cloud === "online" ? "bg-seal" : model.cloud === "checking" ? "bg-warn animate-pulse" : "bg-faint";
+  const dot = !cloud ? "bg-seal" : model.cloud === "online" ? "bg-seal" : model.cloud === "checking" || model.cloud === "waking" ? "bg-warn animate-pulse" : "bg-faint";
   return (
     <div role="group" aria-label="Where replies are written" data-testid="mode-switch" className="inline-flex h-10 items-center rounded-full border border-line p-1 text-xs">
       {(["cloud", "local"] as const).map((mode) => (

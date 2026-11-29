@@ -15,7 +15,7 @@ const STALL_MS = 20_000;
 const WAKE_TIMEOUT_MS = 240_000;
 const WAKE_POLL_MS = 3000;
 
-export type CloudState = "off" | "checking" | "online" | "asleep";
+export type CloudState = "off" | "checking" | "online" | "asleep" | "waking" | "unavailable";
 export type Receipt = { sentBytes: number; receivedBytes: number; sample: string; server: string };
 export type WakeTick = { elapsedMs: number; state: "waking" | "ready" | "blocked" | "asleep" };
 
@@ -94,13 +94,19 @@ export async function checkCloud(): Promise<boolean> {
   if (!CLOUD_PUBKEY) return false;
   try {
     const cfg = await readConfig();
-    // If a scheduled window is set and still open, try that URL first. After it lapses,
-    // do not knock on a dead tunnel; wake-on-demand (ensureAwake) handles a later start.
-    if (!cfg.url || (cfg.until != null && Date.now() > cfg.until)) {
+    // If a scheduled window is set and still open, try that URL first.
+    if (cfg.url && (cfg.until == null || Date.now() <= cfg.until) && (await verifyEndpoint(cfg.url))) return true;
+    if (!cfg.wake) {
+      // After a scheduled window lapses, do not knock on a dead tunnel.
       console.info("Shadow: outside a scheduled awake window");
       return false;
     }
-    return await verifyEndpoint(cfg.url);
+    // Woken through the wake worker: cloud.json stays empty, so re-check the address we
+    // already verified, then ask the worker (read-only GET, never starts anything).
+    if (endpoint && (await verifyEndpoint(endpoint))) return true;
+    const st = await (await timed(`${cfg.wake}/status`, { cache: "no-store" }, CONNECT_MS)).json();
+    const url = typeof st.url === "string" ? st.url : "";
+    return Boolean(url) && (await verifyEndpoint(url));
   } catch (error) {
     console.info("Shadow: cloud unreachable", error instanceof Error ? error.message : error);
     return false;
@@ -111,20 +117,16 @@ export function hasWakeEndpoint(): boolean {
   return Boolean(wakeEndpoint);
 }
 
-/** Starts the instance if needed, polls until the pinned-key health check passes, or times out. */
-export async function ensureAwake(onTick?: (tick: WakeTick) => void, signal?: AbortSignal): Promise<boolean> {
+let wakeFlight: Promise<boolean> | null = null;
+let wakeListeners = new Set<(tick: WakeTick) => void>();
+
+async function runWake(): Promise<boolean> {
+  const tick = (t: WakeTick) => {
+    for (const listener of wakeListeners) listener(t);
+  };
   if (await checkCloud()) return true;
-  if (!wakeEndpoint) {
-    // Config may have been updated (or a scheduled window just opened).
-    try {
-      await readConfig();
-    } catch {
-      /* ignore */
-    }
-    if (await checkCloud()) return true;
-    if (!wakeEndpoint) return false;
-  }
-  onTick?.({ elapsedMs: 0, state: "waking" });
+  if (!wakeEndpoint) return false;
+  tick({ elapsedMs: 0, state: "waking" });
   try {
     await timed(`${wakeEndpoint}/wake`, { method: "POST" }, CONNECT_MS);
   } catch {
@@ -132,17 +134,16 @@ export async function ensureAwake(onTick?: (tick: WakeTick) => void, signal?: Ab
   }
   const started = Date.now();
   while (Date.now() - started < WAKE_TIMEOUT_MS) {
-    if (signal?.aborted) return false;
-    onTick?.({ elapsedMs: Date.now() - started, state: "waking" });
+    tick({ elapsedMs: Date.now() - started, state: "waking" });
     try {
       const st = await (await timed(`${wakeEndpoint}/status`, { cache: "no-store" }, CONNECT_MS)).json();
       if (st.state === "blocked") {
-        onTick?.({ elapsedMs: Date.now() - started, state: "blocked" });
+        tick({ elapsedMs: Date.now() - started, state: "blocked" });
         return false;
       }
       const url = typeof st.url === "string" ? st.url : "";
       if (url && (await verifyEndpoint(url))) {
-        onTick?.({ elapsedMs: Date.now() - started, state: "ready" });
+        tick({ elapsedMs: Date.now() - started, state: "ready" });
         return true;
       }
     } catch {
@@ -150,8 +151,58 @@ export async function ensureAwake(onTick?: (tick: WakeTick) => void, signal?: Ab
     }
     await new Promise((resolve) => setTimeout(resolve, WAKE_POLL_MS));
   }
-  onTick?.({ elapsedMs: Date.now() - started, state: "asleep" });
+  tick({ elapsedMs: Date.now() - started, state: "asleep" });
   return false;
+}
+
+/**
+ * Starts the instance if needed, polls until the pinned-key health check passes, or times out.
+ * Only one wake runs at a time: a page-open wake and a send share the same wait. Aborting `signal`
+ * stops this caller waiting; it does not cancel the shared wake.
+ */
+export async function ensureAwake(onTick?: (tick: WakeTick) => void, signal?: AbortSignal): Promise<boolean> {
+  if (!wakeFlight) {
+    if (await checkCloud()) return true;
+    if (!wakeEndpoint) return false;
+    if (!wakeFlight) {
+      wakeFlight = runWake().finally(() => {
+        wakeFlight = null;
+        wakeListeners = new Set();
+      });
+    }
+  }
+  const flight = wakeFlight;
+  if (onTick) wakeListeners.add(onTick);
+  try {
+    if (!signal) return await flight;
+    if (signal.aborted) return false;
+    return await new Promise<boolean>((resolve) => {
+      const stop = () => resolve(false);
+      signal.addEventListener("abort", stop, { once: true });
+      flight.then(resolve, () => resolve(false)).finally(() => signal.removeEventListener("abort", stop));
+    });
+  } finally {
+    if (onTick) wakeListeners.delete(onTick);
+  }
+}
+
+/** The wake currently running, if any (does not start one). */
+export function wakeInFlight(): Promise<boolean> | null {
+  return wakeFlight;
+}
+
+/** Page opened: if a wake worker is configured and the server is not already up, start waking it now. */
+export async function wakeOnVisit(): Promise<boolean> {
+  if (!CLOUD_PUBKEY) return false;
+  if (!wakeEndpoint) {
+    try {
+      await readConfig();
+    } catch {
+      return false;
+    }
+  }
+  if (!wakeEndpoint) return false;
+  return ensureAwake();
 }
 
 async function getSession() {

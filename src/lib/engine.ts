@@ -1,6 +1,6 @@
 import { CONTEXT_CHAR_BUDGET, MAX_NEW_TOKENS, REMOTE_REPOS, pagesLoadsFromHuggingFace } from "../config";
 import { CLOUD_PROMPT, PERSONA_PROMPT } from "../persona";
-import { CloudError, checkCloud, cloudReply, ensureAwake, type CloudState, type Receipt } from "./cloud";
+import { CloudError, checkCloud, cloudReply, ensureAwake, hasWakeEndpoint, wakeInFlight, wakeOnVisit, type CloudState, type Receipt } from "./cloud";
 import {
   MODELS,
   deviceSignature,
@@ -87,6 +87,9 @@ function readMode(): "cloud" | "local" {
 
 let cloudTimer = 0;
 let cloudChecking: Promise<void> | null = null;
+let visitWakeStarted = false;
+/** A sent message is waiting on a wake; that send reports the outcome itself. */
+let busyWaking = false;
 /** Checks whether Shadow Cloud is awake. In the default UI, a missed check shows the waking state instead of loading a local model. */
 export function refreshCloud(): Promise<void> {
   if (status.mode !== "cloud" || overrides.force || overrides.model) {
@@ -94,10 +97,26 @@ export function refreshCloud(): Promise<void> {
     return Promise.resolve();
   }
   if (cloudChecking) return cloudChecking;
-  if (status.cloud !== "online") emit({ cloud: "checking" });
+  if (status.cloud !== "online" && status.cloud !== "waking" && status.cloud !== "unavailable") emit({ cloud: "checking" });
   cloudChecking = checkCloud()
     .then((ok) => {
-      if (status.mode === "cloud") emit({ cloud: ok ? "online" : "asleep" });
+      if (status.mode !== "cloud") return;
+      // While a wake runs, or after one honestly failed, a missed check must not flip the
+      // status back to the plain asleep state.
+      if (ok) emit({ cloud: "online" });
+      else if (status.cloud !== "waking" && status.cloud !== "unavailable") emit({ cloud: "asleep" });
+      // Wake on visit: once per page load, start waking in the background so it is
+      // often ready by the time the first message is sent. Only with a wake worker configured.
+      if (!ok && !visitWakeStarted && hasWakeEndpoint()) {
+        visitWakeStarted = true;
+        emit({ cloud: "waking" });
+        void wakeOnVisit().then((woke) => {
+          if (status.mode !== "cloud") return;
+          if (woke) {
+            if (status.cloud !== "online") emit({ cloud: "online" });
+          } else if (status.cloud === "waking" && !busyWaking) emit({ cloud: "unavailable" });
+        });
+      }
     })
     .finally(() => {
       cloudChecking = null;
@@ -752,6 +771,9 @@ export function friendlyReplyError(error: unknown): string {
   if (/photo|image|mmproj|multimodal|vision/i.test(message)) {
     return "Couldn't read that photo — try another.";
   }
+  if (/^unavailable$/.test(message)) {
+    return "Shadow couldn't start right now. Try again in a few minutes.";
+  }
   if (/^waking$|cloud is not connected|cloud asleep/i.test(message)) {
     return "Shadow is waking up — one moment. Try again shortly.";
   }
@@ -1064,15 +1086,33 @@ export async function generateReply(
   if (busy) throw new Error("Shadow is still answering.");
   if (status.mode === "cloud") {
     if (status.cloud !== "online") {
-      emit({ cloud: "checking", note: null });
+      emit({ cloud: status.cloud === "waking" ? "waking" : "checking", note: null });
       const wakeCtl = new AbortController();
       const wakeId = ++genSeq;
       activeGen = { id: wakeId, cancel: () => wakeCtl.abort() };
-      const woke = await ensureAwake(() => undefined, wakeCtl.signal);
+      let started = false;
+      busyWaking = true;
+      let woke = false;
+      try {
+        // Joins a wake already started by opening the page, so the message is answered when ready.
+        woke = await ensureAwake((tick) => {
+          if (tick.state === "waking" && status.cloud !== "waking") emit({ cloud: "waking" });
+          if (tick.state === "waking") started = true;
+        }, wakeCtl.signal);
+      } finally {
+        busyWaking = false;
+      }
       if (activeGen?.id === wakeId) activeGen = null;
-      if (wakeCtl.signal.aborted) return { text: "", tokens: 0, tokensPerSec: 0 };
-      emit({ cloud: woke ? "online" : "asleep" });
-      if (!woke && !localMode()) throw new Error("waking");
+      if (wakeCtl.signal.aborted) {
+        // Stopped waiting; the wake itself carries on, so still report how it ends.
+        void wakeInFlight()?.then((ok) => {
+          if (status.mode === "cloud" && status.cloud === "waking" && !busyWaking) emit({ cloud: ok ? "online" : "unavailable" });
+        });
+        return { text: "", tokens: 0, tokensPerSec: 0 };
+      }
+      const failedWake = !woke && (started || status.cloud === "waking") && hasWakeEndpoint();
+      emit({ cloud: woke ? "online" : failedWake ? "unavailable" : "asleep" });
+      if (!woke && !localMode()) throw new Error(failedWake ? "unavailable" : "waking");
     }
     if (status.cloud === "online") {
       busy = true;
