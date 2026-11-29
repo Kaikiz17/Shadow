@@ -1,0 +1,15 @@
+# Shadow wake-on-demand worker.
+# Deploy (needs a Cloudflare account; see README.md):
+#   npx wrangler login
+#   npx wrangler deploy
+#   npx wrangler secret put VAST_API_KEY
+name = "shadow-wake"
+main = "src/index.js"
+compatibility_date = "2026-11-29"
+workers_dev = true
+
+[vars]
+INSTANCE_ID = "63063845"
+CREDIT_FLOOR = "1.70"
+MAX_STARTS_PER_HOUR = "3"
+ALLOW_ORIGIN = "https://kaikiz17.github.io"

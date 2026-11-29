@@ -53,7 +53,7 @@ export const MODELS: Record<ModelKey, ModelInfo> = {
   },
 };
 
-export type Overrides = { debug: boolean; force: ForceKey | null; model: ModelKey | null };
+export type Overrides = { debug: boolean; local: boolean; force: ForceKey | null; model: ModelKey | null };
 
 export function parseOverrides(search: string): Overrides {
   const params = new URLSearchParams(search);
@@ -61,6 +61,7 @@ export function parseOverrides(search: string): Overrides {
   const model = params.get("model");
   return {
     debug: params.get("debug") === "1",
+    local: params.get("local") === "1" || params.get("debug") === "1",
     force: force === "webgpu-q4f16" || force === "webgpu-q4" || force === "wasm" ? force : null,
     model: model != null && model in MODELS ? (model as ModelKey) : null,
   };

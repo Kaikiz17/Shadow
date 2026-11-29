@@ -1,89 +1,70 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 
 const PASSPHRASE = "shadow-test-pass";
 
-test("chat, leak test, self-destruct, offline, and wipe", async ({ page, context }) => {
-  const response = await page.goto("/");
-  expect(response?.headers()["content-security-policy"] ?? "").toContain("connect-src 'self'");
-  const meta = await page.locator('meta[http-equiv="Content-Security-Policy"]').getAttribute("content");
-  expect(meta).toContain("connect-src 'self'");
-  expect(meta).not.toContain("https:");
+const FORBIDDEN =
+  /\b(cloud|server|GPU|on-device|Smart|Lite|Vast|Mistral|Qwen|WebGPU|WASM|llama|tok\/s)\b/i;
 
+async function visibleText(page: Page): Promise<string> {
+  return page.locator("body").innerText();
+}
+
+async function createVault(page: Page) {
   await page.getByTestId("create-vault").waitFor();
-  await expect(page.getByTestId("seal")).toContainText("0 bytes sent");
   await page.getByTestId("passphrase").fill(PASSPHRASE);
   await page.getByTestId("passphrase-confirm").fill(PASSPHRASE);
   await page.getByTestId("create-vault").click();
   await page.getByTestId("composer").waitFor();
+}
+
+test("default UI is a quiet private assistant, with no model download", async ({ page }) => {
+  const onnx: string[] = [];
+  page.on("request", (request) => {
+    if (request.url().includes(".onnx")) onnx.push(request.url());
+  });
+  const errors: string[] = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  page.on("console", (msg) => {
+    if (msg.type() === "error") errors.push(msg.text());
+  });
+
+  const response = await page.goto("/");
+  expect(response?.headers()["content-security-policy"] ?? "").toContain("connect-src 'self'");
+  const meta = await page.locator('meta[http-equiv="Content-Security-Policy"]').getAttribute("content");
+  expect(meta).toContain("connect-src 'self'");
+  expect(meta).toContain("https://*.trycloudflare.com");
+
+  await page.getByTestId("create-vault").waitFor();
+  await expect(page.getByTestId("seal")).toContainText("0 bytes sent");
+  await expect(page.getByTestId("mode-switch")).toHaveCount(0);
+  expect(await visibleText(page)).not.toMatch(FORBIDDEN);
+
+  await createVault(page);
+
+  await expect(page.getByTestId("mode-switch")).toHaveCount(0);
+  await expect(page.getByTestId("composer")).toBeVisible();
+  await expect(page.getByTestId("send")).toBeVisible();
+  expect(await visibleText(page)).not.toMatch(FORBIDDEN);
+
+  await page.getByTestId("open-settings").click();
+  await expect(page.getByTestId("model-smart")).toHaveCount(0);
+  await expect(page.getByTestId("model-fast")).toHaveCount(0);
+  expect(await visibleText(page)).not.toMatch(FORBIDDEN);
+  await page.keyboard.press("Escape");
 
   await page.getByTestId("seal").click();
   await page.getByTestId("leak-test").click();
   await expect(page.getByTestId("leak-result")).toContainText("Blocked");
   await expect(page.getByTestId("leak-result")).not.toContainText("Left the browser");
   expect(await page.getByText("Blocked", { exact: true }).count()).toBeGreaterThanOrEqual(3);
-  await expect(page.getByTestId("bytes-sent")).toHaveText("0 bytes sent");
   await page.keyboard.press("Escape");
 
-  await page.getByTestId("ttl").selectOption("30s");
-  await expect(page.getByTestId("stats")).toContainText(/WebGPU|WASM/);
-  await expect(page.getByTestId("tombstone")).toBeVisible();
-  await expect(page.getByTestId("seal")).toContainText("0 bytes sent");
+  await page.waitForTimeout(1500);
+  expect(onnx, "default UI must not download on-device weights").toEqual([]);
+  expect(errors.filter((line) => !/Failed to load resource|net::ERR|blocked by CORS policy|Content Security Policy|Refused to connect|Fetch API cannot load/.test(line))).toEqual([]);
 
-  await page.getByTestId("new-chat").click();
-  await page.getByTestId("composer").fill("Say hello in a few words.");
-  await page.getByTestId("send").click();
-  await expect
-    .poll(
-      async () => {
-        const text = await page.getByTestId("assistant-message").last().innerText();
-        return text.replace(/^Shadow\s*/, "").replace(/^…/, "").trim();
-      },
-      { timeout: 180_000 },
-    )
-    .toMatch(/\w{2,}/);
-  const reply = await page.getByTestId("assistant-message").last().innerText();
-  expect(reply).not.toMatch(/reply stopped|empty reply/i);
-  const sent = await page.evaluate(() => window.shadowNet.getState().bytesSent);
-  expect(sent).toBe(0);
-  const external = await page.evaluate(() => window.shadowNet.getState().externalSucceeded);
-  expect(external).toBe(0);
-
-  await page.setViewportSize({ width: 390, height: 844 });
-  await expect(page.getByTestId("open-chats")).toBeVisible();
-  await expect(page.getByTestId("composer")).toBeVisible();
-  await expect(page.getByTestId("seal")).toBeVisible();
-  await page.setViewportSize({ width: 1280, height: 800 });
-
-  await page.waitForFunction(async () => {
-    const cache = await caches.open("shadow-models");
-    const keys = await cache.keys();
-    return keys.some((key) => key.url.includes(".onnx"));
-  });
-
-  await context.setOffline(true);
-  await page.reload();
-  await page.getByTestId("passphrase").fill(PASSPHRASE);
-  await page.getByTestId("unlock").click();
-  await expect(page.getByTestId("stats")).toContainText(/WebGPU|WASM/);
-  expect(await page.evaluate(() => navigator.onLine)).toBe(false);
-  await page.getByTestId("composer").fill("Reply with one short sentence.");
-  await page.getByTestId("send").click();
-  await expect
-    .poll(async () => {
-      const text = await page.getByTestId("assistant-message").last().innerText();
-      return text.replace(/^Shadow\s*/, "").replace(/^…/, "").trim();
-    }, { timeout: 180_000 })
-    .toMatch(/\w{2,}/);
-  expect(await page.evaluate(() => window.shadowNet.getState().bytesSent)).toBe(0);
-
-  await context.setOffline(false);
-  await page.evaluate(async () => {
-    const cache = await caches.open("shadow-models");
-    await cache.put("/__shadow_wipe_sentinel__", new Response("1"));
-  });
   await page.getByTestId("open-settings").click();
   await page.getByTestId("wipe").click();
-  const redownload = page.waitForResponse((res) => res.url().includes(".onnx") && res.status() === 200);
   await page.getByTestId("wipe-confirm").click();
   await page.getByTestId("create-vault").waitFor();
   const gone = await page.evaluate(async () => {
@@ -99,14 +80,71 @@ test("chat, leak test, self-destruct, offline, and wipe", async ({ page, context
     });
   });
   expect(gone).toBe(false);
-  const sentinel = await page.evaluate(async () => {
-    const cache = await caches.open("shadow-models");
-    return Boolean(await cache.match("/__shadow_wipe_sentinel__"));
+});
+
+test("asleep state is quiet on desktop and mobile", async ({ page }) => {
+  await page.route("**/cloud.json**", async (route) => {
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ url: "", until: 0 }) });
   });
-  expect(sentinel).toBe(false);
-  const fetched = await redownload;
-  expect(fetched.ok()).toBe(true);
-  // A second service-worker claim can serve the file the new page just stored,
-  // so the final document's transferSize is not a reliable "came from the network" signal.
-  expect(fetched.status()).toBe(200);
+  await page.goto("/");
+  await createVault(page);
+  await expect(page.getByTestId("asleep-state")).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByTestId("model-name")).toContainText("Shadow is waking up — one moment");
+  expect(await visibleText(page)).not.toMatch(FORBIDDEN);
+  await page.screenshot({ path: "/workspace/shadow-shots/asleep-desktop.png", fullPage: true });
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.getByTestId("open-chats")).toBeVisible();
+  await expect(page.getByTestId("asleep-state")).toBeVisible();
+  await expect(page.getByTestId("composer")).toBeVisible();
+  await expect(page.getByTestId("seal")).toBeVisible();
+  await page.screenshot({ path: "/workspace/shadow-shots/asleep-mobile.png", fullPage: true });
+});
+
+test("local flag reveals the hidden on-device switch, not the default UI", async ({ page }) => {
+  await page.goto("/?local=1");
+  await createVault(page);
+  await expect(page.getByTestId("mode-switch")).toBeVisible();
+  await page.getByTestId("open-settings").click();
+  await expect(page.getByTestId("model-smart")).toBeVisible();
+  await expect(page.getByTestId("model-fast")).toBeVisible();
+});
+
+test("encrypted reply from the live instance, desktop and mobile", async ({ page, baseURL }) => {
+  test.skip(!baseURL?.includes("kaikiz17.github.io"), "Live instance CORS allows only the GitHub Pages origin");
+  const errors: string[] = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  await page.goto("/");
+  await createVault(page);
+  await expect(page.getByTestId("model-name")).toHaveText("Shadow", { timeout: 20_000 });
+  await expect(page.getByTestId("status-line")).toContainText("Encrypted · not stored");
+  await page.getByTestId("composer").fill("Reply with one short sentence saying hello.");
+  await page.getByTestId("send").click();
+  await expect
+    .poll(
+      async () => {
+        const text = await page.getByTestId("assistant-message").last().innerText();
+        return text.replace(/^Shadow\s*/, "").replace(/^…/, "").trim();
+      },
+      { timeout: 60_000 },
+    )
+    .toMatch(/\w{2,}/);
+  const reply = await page.getByTestId("assistant-message").last().innerText();
+  expect(reply).not.toMatch(/waking up|try again shortly|nothing to add/i);
+  await expect(page.getByTestId("receipt")).toContainText("Encrypted · not stored");
+  await page.getByTestId("receipt").click();
+  await expect(page.getByTestId("receipt-detail")).toContainText("encrypted");
+  expect(await page.getByTestId("receipt-detail").innerText()).not.toMatch(/AES|GCM|server|ciphertext|GPU/i);
+  await expect(page.getByTestId("seal")).toContainText("Encrypted · not stored");
+  expect(await visibleText(page)).not.toMatch(FORBIDDEN);
+  await page.screenshot({ path: "/workspace/shadow-shots/reply-desktop.png", fullPage: true });
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.getByTestId("open-chats")).toBeVisible();
+  await expect(page.getByTestId("assistant-message").last()).toBeVisible();
+  await expect(page.getByTestId("seal")).toBeVisible();
+  await page.screenshot({ path: "/workspace/shadow-shots/reply-mobile.png", fullPage: true });
+
+  const pageErrors = errors.filter((line) => !/Failed to load resource|net::ERR|blocked by CORS policy|Content Security Policy|Refused to connect/.test(line));
+  expect(pageErrors).toEqual([]);
 });

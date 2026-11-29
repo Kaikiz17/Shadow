@@ -8,7 +8,13 @@ self.addEventListener("install", () => {
 });
 
 self.addEventListener("activate", (event) => {
-  event.waitUntil(self.clients.claim());
+  event.waitUntil(
+    self.clients.claim().then(() =>
+      fetch(new URL("cloud.json", self.location.href), { cache: "no-store" })
+        .then((response) => rememberWake(response))
+        .catch(() => undefined),
+    ),
+  );
 });
 
 const MODEL_CACHE = "shadow-models";
@@ -16,12 +22,13 @@ const MODEL_CACHE = "shadow-models";
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
   if (event.request.method !== "GET") {
-    // Only same-origin writes, plus encrypted chat POSTs to the user's Shadow Cloud server.
-    if (url.origin !== self.location.origin && !(isCloudHost(url) && url.pathname === "/chat")) event.respondWith(Response.error());
+    // Only same-origin writes, plus encrypted chat POSTs and wake/status calls.
+    const allowedPost = isCloudHost(url) && (url.pathname === "/chat" || url.pathname === "/wake");
+    if (url.origin !== self.location.origin && !allowedPost) event.respondWith(Response.error());
     return;
   }
 
-  // Network guard for the page and the model worker: only this site and Hugging Face model files.
+  // Network guard for the page and the model worker: only this site, Hugging Face model files, and Shadow's own endpoints.
   if (url.origin !== self.location.origin && !isModelHost(url.hostname) && !isCloudHost(url)) {
     event.respondWith(Response.error());
     return;
@@ -33,7 +40,14 @@ self.addEventListener("fetch", (event) => {
   }
 
   if (url.origin === self.location.origin && url.pathname.endsWith("/cloud.json")) {
-    event.respondWith(fetch(event.request).catch(() => new Response("{}", { headers: { "Content-Type": "application/json" } })));
+    event.respondWith(
+      fetch(event.request)
+        .then((response) => {
+          rememberWake(response.clone());
+          return response;
+        })
+        .catch(() => new Response("{}", { headers: { "Content-Type": "application/json" } })),
+    );
     return;
   }
 
@@ -136,9 +150,29 @@ function notify(data) {
   });
 }
 
-// Shadow Cloud: the user's own end-to-end encrypted server, reached through a Cloudflare tunnel.
+// Encrypted chat tunnel, plus the optional always-on wake worker listed in cloud.json.
+let wakeOrigin = "";
+
+function rememberWake(response) {
+  response
+    .clone()
+    .json()
+    .then((cfg) => {
+      if (cfg && typeof cfg.wake === "string") {
+        try {
+          const parsed = new URL(cfg.wake);
+          if (parsed.protocol === "https:") wakeOrigin = parsed.origin;
+        } catch {
+          /* ignore bad wake URL */
+        }
+      }
+    })
+    .catch(() => undefined);
+}
+
 function isCloudHost(url) {
-  return url.protocol === "https:" && url.hostname.endsWith(".trycloudflare.com");
+  if (url.protocol === "https:" && url.hostname.endsWith(".trycloudflare.com")) return true;
+  return Boolean(wakeOrigin) && url.origin === wakeOrigin;
 }
 
 function isModelHost(host) {

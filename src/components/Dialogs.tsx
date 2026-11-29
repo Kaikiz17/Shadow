@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react";
-import { pagesLoadsFromHuggingFace } from "../config";
-import { setModelChoice, type ModelStatus } from "../lib/engine";
+import { localMode, setModelChoice, type ModelStatus } from "../lib/engine";
 import { formatBytes } from "../lib/time";
 import { wipeAndReload } from "../lib/wipe";
 import type { NetState } from "../types";
@@ -66,8 +65,8 @@ export function SettingsDialog({
           {confirming ? (
             <div className="mt-5 rounded-lg border border-danger/50 bg-ink-sunken p-4">
               <p className="text-sm leading-6">
-                This permanently deletes every saved chat, the passphrase, and the offline copy of Shadow.
-                The next visit will download the model again.
+                This permanently deletes every saved chat and the passphrase.
+                The next visit starts fresh.
               </p>
               <div className="mt-4 flex gap-2">
                 <Button variant="outline" onClick={() => setConfirming(false)} disabled={wiping}>
@@ -88,6 +87,7 @@ export function SettingsDialog({
             </div>
           ) : (
             <div className="mt-5 space-y-5 text-sm leading-6">
+              {localMode() ? (
               <section>
                 <h2 className="font-medium text-paper">Model</h2>
                 <p className="text-muted">
@@ -124,6 +124,7 @@ export function SettingsDialog({
                 ) : null}
                 {model.note ? <p className="mt-2 text-xs text-faint" data-testid="model-note">{model.note}</p> : null}
               </section>
+              ) : null}
               <section>
                 <h2 className="font-medium text-paper">Install</h2>
                 {install ? (
@@ -137,7 +138,7 @@ export function SettingsDialog({
                   </Button>
                 ) : (
                   <p className="text-muted">
-                    On iPhone, open Share and tap Add to Home Screen. On a computer, use the browser's install or app menu after the model has loaded once.
+                    On iPhone, open Share and tap Add to Home Screen. On a computer, use the browser's install or app menu.
                   </p>
                 )}
               </section>
@@ -150,9 +151,7 @@ export function SettingsDialog({
               <section>
                 <h2 className="font-medium text-paper">Privacy</h2>
                 <p className="text-muted">
-                  {pagesLoadsFromHuggingFace()
-                    ? "Chats are encrypted on this device and never leave it. The only download is the model, once, with no chat text attached. After that, Shadow works offline. The network seal counts every attempt to send data."
-                    : "Chats are encrypted on this device and never leave it. The model is stored on this site, so Shadow can work fully offline. The network seal counts every attempt to send data."}
+                  Chats are encrypted on this device. Replies are encrypted and not stored. The seal counts every attempt to send data.
                 </p>
                 {storage ? <p className="mt-2 text-faint">{storage}</p> : null}
               </section>
@@ -185,7 +184,7 @@ export function MonitorDialog({
         <div className="overflow-y-auto px-5 py-5">
           <DialogTitle className="font-serif text-2xl">Network seal</DialogTitle>
           <DialogDescription className="mt-2 text-sm leading-6 text-muted">
-            The seal counts data this page tries to send. On-device chats send none: the model downloads once, then the counter stays at 0. In Cloud mode, messages are encrypted · sent only to your Shadow server · nothing stored. Every other host stays blocked.
+            The seal counts data this page tries to send. Your messages leave only as encrypted data, and nothing is stored. Every other host stays blocked.
           </DialogDescription>
           <p className="mt-4 font-serif text-4xl text-paper" data-testid="bytes-sent">
             {net.externalSucceeded > 0 ? "Leak" : `${net.bytesSent} bytes sent`}
@@ -195,8 +194,8 @@ export function MonitorDialog({
             <Stat label="Blocked" value={String(net.blocked)} />
             <Stat label="Local reads" value={String(net.sameOrigin)} />
             <Stat label="Off-site allowed" value={String(net.externalSucceeded)} />
-            <Stat label="Model downloads" value={String(net.modelDownloads ?? 0)} />
-            <Stat label="Encrypted to your server" value={`${net.cloudRequests ?? 0} · ${(net.cloudBytes ?? 0).toLocaleString()} B`} />
+            {localMode() ? <Stat label="Downloads" value={String(net.modelDownloads ?? 0)} /> : null}
+            <Stat label="Encrypted" value={`${net.cloudRequests ?? 0} · ${(net.cloudBytes ?? 0).toLocaleString()} B`} />
           </dl>
           <Button
             className="mt-4"

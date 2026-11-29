@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
 import { MAX_INPUT_CHARS } from "../config";
-import { cancelGeneration, friendlyReplyError, generateReply, retryModel, setMode, type ModelStatus } from "../lib/engine";
+import { cancelGeneration, friendlyReplyError, generateReply, localMode, retryModel, setMode, type ModelStatus } from "../lib/engine";
 import { ACCEPT, attachmentNote, readAttachment } from "../lib/files";
 import { DownloadProgress } from "./DownloadProgress";
 import { formatRemaining, TTL_OPTIONS, ttlIdFromMs, type TtlId } from "../lib/time";
@@ -53,7 +53,10 @@ export function ChatScreen(props: Props) {
   }, [props.messages, generating]);
 
   const cloudReady = props.model.mode === "cloud" && props.model.cloud === "online";
-  const ready = props.model.phase === "ready" || cloudReady;
+  const local = localMode();
+  const localReady = local && props.model.phase === "ready";
+  const ready = cloudReady || localReady || (!local && !props.tombstone);
+  const waking = !cloudReady && !localReady && !local;
   const remaining =
     props.active?.expiresAt != null ? formatRemaining(props.active.expiresAt - props.now) : null;
 
@@ -135,7 +138,7 @@ export function ChatScreen(props: Props) {
           New
         </Button>
         <div className="ml-auto flex items-center gap-2">
-          <ModeSwitch model={props.model} />
+          {local ? <ModeSwitch model={props.model} /> : null}
           <Seal state={props.net} onClick={props.onOpenMonitor} />
           <Button variant="ghost" size="sm" onClick={props.onLock}>
             Lock
@@ -158,28 +161,21 @@ export function ChatScreen(props: Props) {
         </aside>
         <section className="flex min-w-0 flex-1 flex-col">
           <div className="flex flex-wrap items-center gap-3 border-b border-line px-4 py-3" data-testid="stats">
-            <div className="min-w-0 flex-1">
-              <p className="truncate text-sm text-paper" data-testid="model-name">
-                {cloudReady ? "Shadow Cloud" : props.model.phase === "ready" ? props.model.label : props.model.detail}
+            <div className="min-w-0 w-full flex-1 sm:w-auto">
+              <p className={"text-sm text-paper " + (waking ? "leading-5" : "truncate")} data-testid="model-name">
+                {waking ? "Shadow is waking up — one moment" : "Shadow"}
               </p>
-              <p className="text-xs text-faint tabular-nums">
-                {cloudReady
-                  ? "Encrypted · your private GPU server"
-                  : props.model.phase === "ready"
-                    ? props.model.backend === "WebGPU"
-                      ? "GPU"
-                      : "On-device"
-                    : props.model.phase === "error"
-                      ? "Stopped"
-                      : "Loading"}
-                {props.model.tokensPerSec == null ? "" : ` · ${props.model.tokensPerSec.toFixed(1)} tok/s`}
+              <p className="text-xs text-faint tabular-nums" data-testid="status-line">
+                {cloudReady ? "Encrypted · not stored" : waking ? "Try sending a message" : localReady ? "On this device" : props.model.phase === "error" ? "Not ready" : "Getting ready"}
               </p>
-              {props.model.mode === "cloud" && props.model.note && !cloudReady ? (
-                <p className="text-xs text-faint" data-testid="model-note">{props.model.note}</p>
+              {waking ? (
+                <div className="shadow-wake-bar mt-2 max-w-xs" data-testid="asleep-state" aria-hidden="true">
+                  <span />
+                </div>
               ) : null}
-              {props.model.upgrade ? (
+              {local && props.model.upgrade ? (
                 <p className="text-xs text-faint tabular-nums" data-testid="upgrade-progress">
-                  Downloading Smart: {Math.round(props.model.upgrade.loaded / 1e6)} of {Math.round(props.model.upgrade.total / 1e6)} MB · keep this screen on
+                  Downloading: {Math.round(props.model.upgrade.loaded / 1e6)} of {Math.round(props.model.upgrade.total / 1e6)} MB · keep this screen on
                 </p>
               ) : null}
             </div>
@@ -226,7 +222,7 @@ export function ChatScreen(props: Props) {
             ) : null}
             {!props.tombstone && props.messages.length === 0 ? (
               <p className="max-w-md font-serif text-2xl leading-snug text-paper">
-                Ask below. Replies are written on this device, then encrypted before they're saved.
+                Ask below. Replies are encrypted and not stored.
               </p>
             ) : null}
             <div className="mx-auto flex max-w-2xl flex-col gap-5">
@@ -252,7 +248,7 @@ export function ChatScreen(props: Props) {
             className="border-t border-line px-3 py-3"
             style={{ paddingBottom: "calc(0.75rem + env(safe-area-inset-bottom) + var(--kb))" }}
           >
-            {props.model.phase === "loading" ? <DownloadProgress model={props.model} className="mx-auto mb-3 max-w-2xl" /> : null}
+            {local && props.model.phase === "loading" ? <DownloadProgress model={props.model} className="mx-auto mb-3 max-w-2xl" /> : null}
             {props.model.phase === "error" ? (
               <div className="mx-auto mb-2 flex max-w-2xl items-center gap-3">
                 <p className="flex-1 text-sm text-danger" data-testid="model-error">
@@ -313,8 +309,8 @@ export function ChatScreen(props: Props) {
                 rows={1}
                 value={draft}
                 maxLength={MAX_INPUT_CHARS}
-                placeholder={ready ? "Message Shadow" : props.model.phase === "error" ? "Tap Retry above" : "Getting ready…"}
-                disabled={!ready || props.tombstone || !props.active}
+                placeholder={props.tombstone ? "This chat has ended" : "Message Shadow"}
+                disabled={props.tombstone || !props.active || generating || (local && !cloudReady && props.model.phase !== "ready")}
                 onChange={(event) => setDraft(event.target.value)}
                 onKeyDown={onKeyDown}
               />
@@ -327,7 +323,7 @@ export function ChatScreen(props: Props) {
                   Stop
                 </Button>
               ) : (
-                <Button type="submit" data-testid="send" disabled={!ready || (!draft.trim() && !attachment) || !props.active || props.tombstone}>
+                <Button type="submit" data-testid="send" disabled={generating || (!draft.trim() && !attachment) || !props.active || props.tombstone || (local && !cloudReady && props.model.phase !== "ready")}>
                   Send
                 </Button>
               )}
@@ -340,7 +336,7 @@ export function ChatScreen(props: Props) {
         <DialogContent>
           <div className="px-5 py-5">
             <DialogTitle className="font-serif text-2xl">Chats</DialogTitle>
-            <DialogDescription className="mt-1 text-sm text-muted">Encrypted on this device.</DialogDescription>
+            <DialogDescription className="mt-1 text-sm text-muted">Encrypted · not stored.</DialogDescription>
             <div className="mt-4 max-h-[50dvh] overflow-auto">
               <ChatList
                 chats={props.chats}
@@ -434,21 +430,17 @@ function ModeSwitch({ model }: { model: ModelStatus }) {
   );
 }
 
-function ReceiptTag({ receipt }: { receipt: NonNullable<ChatMessage["receipt"]> }) {
+function ReceiptTag({ receipt: _receipt }: { receipt: NonNullable<ChatMessage["receipt"]> }) {
   const [open, setOpen] = useState(false);
   return (
     <div className="mt-2 text-xs text-faint">
       <button type="button" data-testid="receipt" onClick={() => setOpen(!open)} className="rounded-full border border-line px-2 py-0.5 transition-colors hover:text-paper">
-        🔒 encrypted · not stored
+        Encrypted · not stored
       </button>
       {open ? (
         <div data-testid="receipt-detail" className="mt-2 max-w-md rounded-lg border border-line bg-ink-sunken p-3 leading-5">
-          <p>
-            Sent {receipt.sentBytes.toLocaleString()} bytes of AES-256-GCM ciphertext to your Shadow server ({receipt.server}); received{" "}
-            {receipt.receivedBytes.toLocaleString()} encrypted bytes back.
-          </p>
-          <p className="mt-1 break-all font-mono text-[11px] text-muted">{receipt.sample}…</p>
-          <p className="mt-1">The key was made on this device for this session. The server keeps no logs and stores nothing; your copy is saved encrypted here.</p>
+          <p>Your message left this device only as encrypted data, and nothing was kept.</p>
+          <p className="mt-1">The lock was made here, for this conversation. Your copy is saved encrypted on this device.</p>
         </div>
       ) : null}
     </div>

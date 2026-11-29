@@ -13,7 +13,7 @@ export function Seal({
 }) {
   const leaking = state.externalSucceeded > 0;
   const cloud = !leaking && (state.cloudRequests ?? 0) > 0;
-  const label = leaking ? "Leak" : cloud ? "🔒 Encrypted · your server" : state.bytesSent === 0 ? "0 bytes sent" : `${state.bytesSent} bytes sent`;
+  const label = leaking ? "Leak" : cloud ? "Encrypted · not stored" : state.bytesSent === 0 ? "0 bytes sent" : `${state.bytesSent} bytes sent`;
   return (
     <button
       type="button"

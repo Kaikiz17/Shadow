@@ -10,7 +10,7 @@ Tag @vast_ai and add #BuiltOnVast. Keep the post public until 4 December. On dea
 
 I built Shadow for the @vast_ai Fall 2026 Showcase. #BuiltOnVast
 
-A private AI with two engines: a 24B model on my own Vast GPU, end-to-end encrypted with nothing stored, and an on-device model that still answers offline.
+A private AI that feels like just Shadow: your messages are end-to-end encrypted and not stored. It runs a 24B model on a Vast GPU that wakes when someone sends a message and sleeps when they're done.
 
 https://kaikiz17.github.io/Shadow/
 
@@ -18,12 +18,12 @@ https://kaikiz17.github.io/Shadow/
 
 ## Optional thread
 
-2/ Cloud mode runs Mistral Small 3.2 24B on an RTX 3090 I rent on Vast.ai. Your browser makes a fresh key each session and seals every message with AES-256-GCM (ECDH P-256) to a server key pinned in the app, on top of TLS. The server keeps no logs and stores nothing. Each reply carries a receipt with the ciphertext bytes sent.
+2/ Every message is sealed in the browser with AES-256-GCM. The key is made on the device for that session (ECDH P-256) with a server key pinned in the app, on top of TLS. The server keeps no logs and stores nothing. Each reply carries a plain-language receipt: encrypted, not stored.
 
-3/ Flip the switch to On-device, or lose signal, and Shadow answers from a model in your browser (Qwen3-0.6B on WebGPU, SmolLM2 on phones). The seal then reads 0 bytes sent, and the leak test shows every other site blocked.
+3/ The GPU is not on 24/7. When someone sends a message, a tiny always-on worker (the Vast key never sits in the browser) starts the instance if it's asleep. The app shows a quiet “waking up” state, then talks directly to the tunnel once the pinned key checks out. After 20 idle minutes, the instance stops itself.
 
-4/ To keep it cheap, the GPU sleeps when nobody is chatting and wakes for demo hours, so the whole cloud side runs on a few dollars of Vast credit. Chats stay encrypted on your device either way.
+4/ Open the network seal: other hosts stay blocked. Flip on airplane mode after a reply and your encrypted copy is still on the device. The UI never talks about clouds, GPUs or models — it just feels like a private assistant.
 
-5/ Reused, not rewritten: Mistral Small 3.2 (Mistral AI, Apache-2.0), llama.cpp, Qwen3 (Apache-2.0), SmolLM2 (Apache-2.0), Transformers.js, ONNX Runtime, cloudflared. New: the private shell, the encrypted cloud protocol and server, the network seal and receipts.
+5/ Reused, not rewritten: Mistral Small 3.2 (Mistral AI, Apache-2.0), llama.cpp, cloudflared. New: the private shell, the encrypted protocol and server, wake-on-demand, the network seal and receipts.
 
 Code: https://github.com/Kaikiz17/Shadow

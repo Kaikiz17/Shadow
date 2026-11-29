@@ -1,6 +1,6 @@
 import { CONTEXT_CHAR_BUDGET, MAX_NEW_TOKENS, REMOTE_REPOS, pagesLoadsFromHuggingFace } from "../config";
 import { CLOUD_PROMPT, PERSONA_PROMPT } from "../persona";
-import { CloudError, checkCloud, cloudReply, type CloudState, type Receipt } from "./cloud";
+import { CloudError, checkCloud, cloudReply, ensureAwake, type CloudState, type Receipt } from "./cloud";
 import {
   MODELS,
   deviceSignature,
@@ -64,8 +64,19 @@ const LOAD_STALL_MS = 120_000;
 
 const listeners = new Set<(status: ModelStatus) => void>();
 
+const overrides = parseOverrides(typeof location === "undefined" ? "" : location.search);
+export function debugMode(): boolean {
+  return overrides.debug;
+}
+
+/** On-device model UI and loading are hidden unless ?local=1 or ?debug=1. */
+export function localMode(): boolean {
+  return overrides.local;
+}
+
 const MODE_KEY = "shadow-mode";
 function readMode(): "cloud" | "local" {
+  if (!localMode()) return "cloud";
   try {
     return localStorage.getItem(MODE_KEY) === "local" ? "local" : "cloud";
   } catch {
@@ -75,7 +86,7 @@ function readMode(): "cloud" | "local" {
 
 let cloudTimer = 0;
 let cloudChecking: Promise<void> | null = null;
-/** Checks whether Shadow Cloud is awake. Never blocks replies: until it answers, on-device is used. */
+/** Checks whether Shadow Cloud is awake. In the default UI, a missed check shows the waking state instead of loading a local model. */
 export function refreshCloud(): Promise<void> {
   if (status.mode !== "cloud" || overrides.force || overrides.model) {
     if (status.cloud !== "off") emit({ cloud: "off" });
@@ -96,6 +107,7 @@ export function refreshCloud(): Promise<void> {
 }
 
 export function setMode(mode: "cloud" | "local"): void {
+  if (mode === "local" && !localMode()) return;
   try {
     localStorage.setItem(MODE_KEY, mode);
   } catch {
@@ -312,10 +324,6 @@ function planFor(c: Candidate): Plan {
 
 const MIN_SMART_TPS = 3;
 const BENCH_KEY = "shadow-bench";
-const overrides = parseOverrides(typeof location === "undefined" ? "" : location.search);
-export function debugMode(): boolean {
-  return overrides.debug;
-}
 
 /* ---------- worker plumbing ---------- */
 type WorkerMsg =
@@ -740,16 +748,25 @@ function friendlyLoadError(message: string): string {
 
 export function friendlyReplyError(error: unknown): string {
   const message = error instanceof Error ? error.message : "";
+  if (/waking|cloud is not|cloud unreachable|cloud asleep|unavailable/i.test(message)) {
+    return "Shadow is waking up — one moment. Try again shortly.";
+  }
   if (/too long|no first token|stalled|StuckError/i.test(message) || (error && error.constructor && error.constructor.name === "StuckError")) {
     return "The reply took too long. Tap Try again.";
   }
-  if (/not ready/i.test(message)) return "The model isn't ready yet.";
+  if (/not ready/i.test(message)) return "Shadow isn't ready yet.";
   if (/still answering/i.test(message)) return "Shadow is still answering.";
   return "The reply didn't finish. Tap Try again.";
 }
 
 export function startModel(): Promise<void> {
   if (status.cloud === "off" && status.mode === "cloud") void refreshCloud();
+  if (!localMode()) {
+    if (status.phase !== "ready" || status.downloading) {
+      emit({ phase: "ready", label: "Shadow", detail: "", backend: "", downloading: false, error: null, progress: null, loadedBytes: null, totalBytes: null });
+    }
+    return Promise.resolve();
+  }
   if (!loadPromise) {
     loadPromise = runLoad().catch((error: unknown) => {
       const message = error instanceof Error ? error.message : "The model failed to load.";
@@ -977,10 +994,10 @@ export function aboutShadowAnswer(text: string): string | null {
       /\b(private|secure|offline|online)\b\s*$/.test(q) ||
       /\b(need|use|require)s? (the )?(internet|wifi|wi fi|a connection|a server)\b/.test(q));
   if (privacy) {
-    return "No. I run entirely on this device. Your messages are never sent anywhere: the network seal at the top counts the bytes this app sends, and it stays at 0. Chats are encrypted with your passphrase and stored only in this browser. The only download was the AI model itself, once.";
+    return "Your messages are encrypted and not stored. The seal at the top shows what's sent, and it's only encrypted data.";
   }
   if (/^((who|what) are you|what is shadow|are you (an? )?(ai|bot|robot|human|real|chatgpt))$/.test(q)) {
-    return "I'm Shadow, a private AI assistant that runs fully on this device. Nothing you type leaves it, and I keep working in airplane mode.";
+    return "I'm Shadow, a private AI assistant. Your messages are encrypted and not stored.";
   }
   return null;
 }
@@ -1008,43 +1025,57 @@ export async function generateReply(
   onReset?: () => void,
 ): Promise<GenResult> {
   if (busy) throw new Error("Shadow is still answering.");
-  if (status.mode === "cloud" && status.cloud === "online") {
-    busy = true;
-    const ctl = new AbortController();
-    const id = ++genSeq;
-    activeGen = { id, cancel: () => ctl.abort() };
-    const started = performance.now();
-    let firstAt: number | null = null;
-    let streamed = "";
-    try {
-      const prompt = [{ role: "system", content: CLOUD_PROMPT }, ...cloudHistory(messages)];
-      const result = await cloudReply(
-        prompt,
-        (chunk) => {
-          if (firstAt == null) {
-            firstAt = performance.now();
-            emit({ firstTokenMs: Math.round(firstAt - started) });
-          }
-          streamed += chunk;
-          onText(chunk);
-        },
-        ctl.signal,
-      );
-      const seconds = Math.max((performance.now() - (firstAt ?? started)) / 1000, 0.001);
-      const tokensPerSec = result.tokens > 1 ? (result.tokens - 1) / seconds : 0;
-      emit({ tokensPerSec, lastTokens: result.tokens || null, note: null });
-      return { text: result.text, tokens: result.tokens, tokensPerSec, receipt: result.receipt };
-    } catch (error) {
-      if (ctl.signal.aborted) return { text: streamed, tokens: 0, tokensPerSec: 0 };
-      // Keep a half-finished cloud reply rather than starting over.
-      if (error instanceof CloudError && error.partial && streamed.trim()) return { text: streamed, tokens: 0, tokensPerSec: 0 };
-      console.info("Shadow: cloud unavailable, answering on-device", error instanceof Error ? error.message : error);
-      emit({ cloud: "asleep", note: "Cloud asleep — using on-device." });
-      onReset?.();
-      void refreshCloud();
-    } finally {
-      busy = false;
-      if (activeGen?.id === id) activeGen = null;
+  if (status.mode === "cloud") {
+    if (status.cloud !== "online") {
+      emit({ cloud: "checking", note: null });
+      const wakeCtl = new AbortController();
+      const wakeId = ++genSeq;
+      activeGen = { id: wakeId, cancel: () => wakeCtl.abort() };
+      const woke = await ensureAwake(() => undefined, wakeCtl.signal);
+      if (activeGen?.id === wakeId) activeGen = null;
+      if (wakeCtl.signal.aborted) return { text: "", tokens: 0, tokensPerSec: 0 };
+      emit({ cloud: woke ? "online" : "asleep" });
+      if (!woke && !localMode()) throw new Error("waking");
+    }
+    if (status.cloud === "online") {
+      busy = true;
+      const ctl = new AbortController();
+      const id = ++genSeq;
+      activeGen = { id, cancel: () => ctl.abort() };
+      const started = performance.now();
+      let firstAt: number | null = null;
+      let streamed = "";
+      try {
+        const prompt = [{ role: "system", content: CLOUD_PROMPT }, ...cloudHistory(messages)];
+        const result = await cloudReply(
+          prompt,
+          (chunk) => {
+            if (firstAt == null) {
+              firstAt = performance.now();
+              emit({ firstTokenMs: Math.round(firstAt - started) });
+            }
+            streamed += chunk;
+            onText(chunk);
+          },
+          ctl.signal,
+        );
+        const seconds = Math.max((performance.now() - (firstAt ?? started)) / 1000, 0.001);
+        const tokensPerSec = result.tokens > 1 ? (result.tokens - 1) / seconds : 0;
+        emit({ tokensPerSec, lastTokens: result.tokens || null, note: null });
+        return { text: result.text, tokens: result.tokens, tokensPerSec, receipt: result.receipt };
+      } catch (error) {
+        if (ctl.signal.aborted) return { text: streamed, tokens: 0, tokensPerSec: 0 };
+        // Keep a half-finished reply rather than starting over.
+        if (error instanceof CloudError && error.partial && streamed.trim()) return { text: streamed, tokens: 0, tokensPerSec: 0 };
+        console.info("Shadow: encrypted reply unavailable", error instanceof Error ? error.message : error);
+        emit({ cloud: "asleep" });
+        if (!localMode()) throw new Error("waking");
+        onReset?.();
+        void refreshCloud();
+      } finally {
+        busy = false;
+        if (activeGen?.id === id) activeGen = null;
+      }
     }
   }
   const lastUser = messages[messages.length - 1];
@@ -1103,7 +1134,7 @@ export async function generateReply(
       } catch (second) {
         killWorker();
         loadPromise = null;
-        emit({ phase: "error", error: "Shadow couldn't answer just now. Tap Retry, or choose Lite in Settings.", progress: null });
+        emit({ phase: "error", error: "Shadow couldn't answer just now. Tap Retry.", progress: null });
         throw second instanceof StuckError ? new Error("The reply took too long. Tap Try again.") : second;
       }
     }

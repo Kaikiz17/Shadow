@@ -83,7 +83,9 @@
   function isCloud(url) {
     try {
       const host = new URL(url, location.href).hostname;
-      return Boolean(window.shadowCloudHost) && host === window.shadowCloudHost && host.endsWith(".trycloudflare.com");
+      if (window.shadowCloudHost && host === window.shadowCloudHost && host.endsWith(".trycloudflare.com")) return true;
+      if (window.shadowWakeHost && host === window.shadowWakeHost) return true;
+      return false;
     } catch {
       return false;
     }

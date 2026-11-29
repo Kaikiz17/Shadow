@@ -19,9 +19,12 @@ function resolveBase(): string {
 
 const base = resolveBase();
 const pages = process.env.GITHUB_PAGES === "true" || process.env.VITE_MODEL_SOURCE === "huggingface";
-const connectSrc = pages
-  ? "connect-src 'self' https://huggingface.co https://*.huggingface.co https://*.hf.co https://*.trycloudflare.com"
-  : "connect-src 'self'";
+const wakeOrigin = (process.env.VITE_WAKE_ORIGIN ?? "").trim().replace(/\/$/, "");
+const connectSrc = [
+  "connect-src 'self' https://*.trycloudflare.com",
+  pages ? "https://huggingface.co https://*.huggingface.co https://*.hf.co" : "",
+  wakeOrigin,
+].filter(Boolean).join(" ");
 
 const CSP = [
   "default-src 'self'",

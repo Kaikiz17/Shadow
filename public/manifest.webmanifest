@@ -1,7 +1,7 @@
 {
   "name": "Shadow",
   "short_name": "Shadow",
-  "description": "A private AI assistant that runs on this device.",
+  "description": "A private AI assistant.",
   "start_url": ".",
   "scope": ".",
   "display": "standalone",

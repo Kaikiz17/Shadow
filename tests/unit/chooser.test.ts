@@ -3,8 +3,9 @@ import { THRESHOLDS, deviceSignature, forcedCandidate, gpuDtype, parseOverrides,
 
 describe("chooser", () => {
   it("parses overrides and ignores junk", () => {
-    expect(parseOverrides("?debug=1&force=webgpu-q4&model=lfm2")).toEqual({ debug: true, force: "webgpu-q4", model: "lfm2" });
-    expect(parseOverrides("?force=cuda&model=gemma")).toEqual({ debug: false, force: null, model: null });
+    expect(parseOverrides("?debug=1&force=webgpu-q4&model=lfm2")).toEqual({ debug: true, local: true, force: "webgpu-q4", model: "lfm2" });
+    expect(parseOverrides("?force=cuda&model=gemma")).toEqual({ debug: false, local: false, force: null, model: null });
+    expect(parseOverrides("?local=1")).toEqual({ debug: false, local: true, force: null, model: null });
   });
   it("uses q4f16 only with shader-f16", () => {
     expect(gpuDtype(true)).toBe("q4f16");

@@ -10,6 +10,11 @@ Optional GPU backend for Shadow, run on a rented Vast.ai GPU. Chats stay private
   - No request logging (aiohttp access log off, llama.cpp logs timings only). Nothing is written to disk.
     Verified by sending a unique canary string and grepping the whole server for it: 0 files.
   - CORS allows only `https://kaikiz17.github.io`.
-- **Sleep/wake:** the server stops itself (Vast per-instance key) after 20 idle minutes once its awake window ends,
-  with a hard cap of 3 hours. `start.sh` runs on every boot and publishes the new tunnel URL; the app reads it from
-  `public/cloud.json` together with an `until` time and never contacts the server outside that window.
+- **Sleep/wake:** the server stops itself (Vast per-instance key) after 20 idle minutes, with a hard cap of 3 hours
+  unless an awake-until timestamp is set. `start.sh` runs on every boot and publishes the new tunnel URL as the
+  instance label. The app may still read a scheduled window from `public/cloud.json`.
+- **Wake-on-demand:** `cloud/wake-worker` is a Cloudflare Worker (Vast key held as a secret, never in the browser)
+  with rate-limited `POST /wake` and `GET /status`, CORS limited to `https://kaikiz17.github.io`. It refuses to
+  start if credit is below $1.70 and caps starts per hour. The worker does not proxy chat: the app gets the current
+  tunnel URL, checks the pinned key, and talks to it with the existing E2E protocol. Deploy steps are in
+  `cloud/wake-worker/README.md`.

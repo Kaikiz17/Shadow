@@ -1,8 +1,10 @@
 /**
- * Shadow Cloud: optional, end-to-end encrypted replies from George's own GPU server on Vast.ai.
+ * Encrypted replies from George's own GPU instance on Vast.ai.
  * Every request is sealed with AES-256-GCM under a key from ECDH P-256 between a fresh per-session
  * browser key and the server key pinned below. TLS (Cloudflare tunnel) is a second layer on top.
  * The server keeps no logs and stores nothing; see cloud/server.py.
+ * The Vast API key is never in the browser. Waking the instance is done by a separate always-on
+ * worker (cloud/wake-worker) when `cloud.json` includes a `wake` URL.
  */
 import { CLOUD_PUBKEY } from "../config";
 
@@ -10,19 +12,24 @@ const INFO = new TextEncoder().encode("shadow-cloud-v1");
 const CONNECT_MS = 8000;
 const FIRST_MS = 30_000;
 const STALL_MS = 20_000;
+const WAKE_TIMEOUT_MS = 240_000;
+const WAKE_POLL_MS = 3000;
 
 export type CloudState = "off" | "checking" | "online" | "asleep";
 export type Receipt = { sentBytes: number; receivedBytes: number; sample: string; server: string };
+export type WakeTick = { elapsedMs: number; state: "waking" | "ready" | "blocked" | "asleep" };
 
 const b64 = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes));
 const unb64 = (text: string) => Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
 
 let endpoint: string | null = null;
+let wakeEndpoint: string | null = null;
 let session: { pair: CryptoKeyPair; epk: Uint8Array; key: CryptoKey } | null = null;
 
 declare global {
   interface Window {
     shadowCloudHost?: string;
+    shadowWakeHost?: string;
   }
 }
 
@@ -36,33 +43,115 @@ async function timed(url: string, init: RequestInit, ms: number): Promise<Respon
   }
 }
 
-/** Reads the current server address (it changes when the server wakes) and checks it holds the pinned key. */
-export async function checkCloud(): Promise<boolean> {
-  if (!CLOUD_PUBKEY) return false;
+function validTunnel(url: string): boolean {
+  return /^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/.test(url);
+}
+
+function validWake(url: string): boolean {
   try {
-    const cfg = await (await timed(`${import.meta.env.BASE_URL}cloud.json?t=${Date.now()}`, { cache: "no-store" }, CONNECT_MS)).json();
-    const url = String(cfg.url || "");
-    // The server is only scheduled awake until `until`; after that it sleeps, so don't knock.
-    if (!url || (typeof cfg.until === "number" && Date.now() > cfg.until)) {
-      console.info("Shadow: cloud is asleep (outside its awake window)");
-      return false;
-    }
-    if (!/^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/.test(url)) {
-      console.info("Shadow: cloud not configured");
-      return false;
-    }
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" && (parsed.hostname.endsWith(".workers.dev") || parsed.hostname.endsWith(".trycloudflare.com"));
+  } catch {
+    return false;
+  }
+}
+
+async function verifyEndpoint(url: string): Promise<boolean> {
+  if (!CLOUD_PUBKEY || !validTunnel(url)) return false;
+  try {
     window.shadowCloudHost = new URL(url).host;
     const health = await (await timed(`${url}/health`, { cache: "no-store" }, CONNECT_MS)).json();
     if (!health.ok || !health.ready || health.pub !== CLOUD_PUBKEY) {
-      console.info(`Shadow: cloud check failed (ready ${health.ready}, key ${health.pub === CLOUD_PUBKEY ? "ok" : "mismatch"})`);
+      console.info(`Shadow: endpoint check failed (ready ${health.ready}, key ${health.pub === CLOUD_PUBKEY ? "ok" : "mismatch"})`);
       return false;
     }
     endpoint = url;
     return true;
   } catch (error) {
+    console.info("Shadow: endpoint unreachable", error instanceof Error ? error.message : error);
+    return false;
+  }
+}
+
+async function readConfig(): Promise<{ url: string; until: number | null; wake: string | null }> {
+  const cfg = await (await timed(`${import.meta.env.BASE_URL}cloud.json?t=${Date.now()}`, { cache: "no-store" }, CONNECT_MS)).json();
+  const url = String(cfg.url || "");
+  const until = typeof cfg.until === "number" ? cfg.until : null;
+  const wake = typeof cfg.wake === "string" && validWake(cfg.wake) ? cfg.wake.replace(/\/$/, "") : null;
+  wakeEndpoint = wake;
+  if (wake) {
+    try {
+      window.shadowWakeHost = new URL(wake).host;
+    } catch {
+      window.shadowWakeHost = undefined;
+    }
+  }
+  return { url, until, wake };
+}
+
+/** Reads the current server address (it changes when the server wakes) and checks it holds the pinned key. */
+export async function checkCloud(): Promise<boolean> {
+  if (!CLOUD_PUBKEY) return false;
+  try {
+    const cfg = await readConfig();
+    // If a scheduled window is set and still open, try that URL first. After it lapses,
+    // do not knock on a dead tunnel; wake-on-demand (ensureAwake) handles a later start.
+    if (!cfg.url || (cfg.until != null && Date.now() > cfg.until)) {
+      console.info("Shadow: outside a scheduled awake window");
+      return false;
+    }
+    return await verifyEndpoint(cfg.url);
+  } catch (error) {
     console.info("Shadow: cloud unreachable", error instanceof Error ? error.message : error);
     return false;
   }
+}
+
+export function hasWakeEndpoint(): boolean {
+  return Boolean(wakeEndpoint);
+}
+
+/** Starts the instance if needed, polls until the pinned-key health check passes, or times out. */
+export async function ensureAwake(onTick?: (tick: WakeTick) => void, signal?: AbortSignal): Promise<boolean> {
+  if (await checkCloud()) return true;
+  if (!wakeEndpoint) {
+    // Config may have been updated (or a scheduled window just opened).
+    try {
+      await readConfig();
+    } catch {
+      /* ignore */
+    }
+    if (await checkCloud()) return true;
+    if (!wakeEndpoint) return false;
+  }
+  onTick?.({ elapsedMs: 0, state: "waking" });
+  try {
+    await timed(`${wakeEndpoint}/wake`, { method: "POST" }, CONNECT_MS);
+  } catch {
+    /* still poll /status; the start may already be in flight */
+  }
+  const started = Date.now();
+  while (Date.now() - started < WAKE_TIMEOUT_MS) {
+    if (signal?.aborted) return false;
+    onTick?.({ elapsedMs: Date.now() - started, state: "waking" });
+    try {
+      const st = await (await timed(`${wakeEndpoint}/status`, { cache: "no-store" }, CONNECT_MS)).json();
+      if (st.state === "blocked") {
+        onTick?.({ elapsedMs: Date.now() - started, state: "blocked" });
+        return false;
+      }
+      const url = typeof st.url === "string" ? st.url : "";
+      if (url && (await verifyEndpoint(url))) {
+        onTick?.({ elapsedMs: Date.now() - started, state: "ready" });
+        return true;
+      }
+    } catch {
+      /* keep waiting */
+    }
+    await new Promise((resolve) => setTimeout(resolve, WAKE_POLL_MS));
+  }
+  onTick?.({ elapsedMs: Date.now() - started, state: "asleep" });
+  return false;
 }
 
 async function getSession() {

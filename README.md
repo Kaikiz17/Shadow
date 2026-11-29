@@ -1,8 +1,8 @@
 # Shadow
 
-Shadow is a private AI assistant that runs in the browser. After the app and its model have been saved on the device, a chat does not open a connection. Chats are encrypted on the device. A counter on the page stays at **0 bytes sent**, and a leak test shows that a call to another site is blocked.
+Shadow is a private AI assistant. Replies come from a 24B model on a Vast.ai GPU, end-to-end encrypted, with nothing stored. The GPU wakes when someone sends a message and stops itself after 20 idle minutes. The app shows a quiet waking state until it's ready. A network seal counts every attempt to send data; every other host stays blocked.
 
-**Smart** (default) is Qwen3-0.6B. It runs on WebGPU when the device has a fast GPU, otherwise it is offered after a speed check. **Lite** is SmolLM2-135M: a smaller model that starts quickly on phones. Shadow begins on Lite so you can chat while Smart downloads, then switches if this device can run it well.
+The on-device models (Qwen3-0.6B / SmolLM2-135M) remain in the repo for `?local=1` or `?debug=1`. They are not shown or downloaded in the default UI.
 
 Attach a text or code file and ask about it. Pictures stay on the device; image understanding is not included yet.
 
@@ -175,4 +175,4 @@ Not checked here: a physical phone, WebGPU, or the Qwen2.5-0.5B weights actually
 - Encryption protects the chats from someone who has the database and not the passphrase. It does not protect a device that is already unlocked, and it is not an audited implementation.
 - The service worker and Cache Storage can be cleared by the browser. If that happens before you needed offline, load the app once more while online.
 - Both fine-tunes scored below the base model, so the site ships the published base weights. Attempt 1's q8 export was not shipped.
-- There is no camera, no account, and no server.
+- There is no camera and no account. The default app talks only to your own encrypted Shadow instance, when it is awake.
