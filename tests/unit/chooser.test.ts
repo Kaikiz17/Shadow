@@ -69,3 +69,20 @@ describe("cloudHistory", () => {
       { type: "image_url", image_url: { url: jpeg } },
     ]);
   });
+
+  it("only sends the latest picture, so earlier photos do not overflow the request", () => {
+    const first = "data:image/jpeg;base64,aaaa";
+    const second = "data:image/jpeg;base64,bbbb";
+    const h = cloudHistory([
+      { id: "1", role: "user", content: "first", attachment: { name: "a.jpg", kind: "image", image: first, thumb: first } },
+      { id: "2", role: "assistant", content: "ok" },
+      { id: "3", role: "user", content: "second", attachment: { name: "b.jpg", kind: "image", image: second, thumb: second } },
+    ]);
+    expect(h).toHaveLength(3);
+    expect(typeof h[0].content).toBe("string");
+    expect(String(h[0].content)).toMatch(/a\.jpg/);
+    expect(h[2].content).toEqual([
+      { type: "text", text: "second" },
+      { type: "image_url", image_url: { url: second } },
+    ]);
+  });

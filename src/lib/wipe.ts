@@ -1,4 +1,4 @@
-import { closeDatabase, deleteDatabase, disableDatabase } from "./db";
+import { closeDatabase, deleteDatabase, disableDatabase, persistDbPointer } from "./db";
 import { cancelGeneration } from "./engine";
 
 const WIPE_BUDGET_MS = 1_800;
@@ -50,6 +50,7 @@ export async function clearSiteData(): Promise<void> {
     await closeDatabase().catch(() => undefined);
   }
   clearWebStorage();
+  persistDbPointer();
   deleteCachesInBackground();
   try {
     await unregisterWorkers(400);
@@ -69,6 +70,7 @@ export async function wipeAndReload(): Promise<void> {
     await closeDatabase().catch(() => undefined);
   }
   clearWebStorage();
+  persistDbPointer();
   deleteCachesInBackground();
   try {
     await unregisterWorkers(Math.min(400, remaining()));

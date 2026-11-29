@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
 import { MAX_INPUT_CHARS } from "../config";
 import { cancelGeneration, friendlyReplyError, generateReply, localMode, retryModel, setMode, type ModelStatus } from "../lib/engine";
-import { ACCEPT, ACCEPT_IMAGES, AttachmentError, attachmentNote, readAttachment } from "../lib/files";
+import { ACCEPT, AttachmentError, attachmentNote, readAttachment } from "../lib/files";
 import { DownloadProgress } from "./DownloadProgress";
 import { formatRemaining, TTL_OPTIONS, ttlIdFromMs, type TtlId } from "../lib/time";
 import type { Attachment, ChatMessage, ChatMeta, NetState } from "../types";
@@ -38,7 +38,6 @@ export function ChatScreen(props: Props) {
   const [attachment, setAttachment] = useState<Attachment | null>(null);
   const [lastFailed, setLastFailed] = useState<{ text: string; attachment: Attachment | null } | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
-  const imageInput = useRef<HTMLInputElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   const coarse = useRef(false);
@@ -301,32 +300,10 @@ export function ChatScreen(props: Props) {
                   onPick(picked);
                 }}
               />
-              <input
-                ref={imageInput}
-                type="file"
-                accept={ACCEPT_IMAGES}
-                className="hidden"
-                data-testid="image-input"
-                onChange={(event) => {
-                  const picked = event.target.files?.[0];
-                  event.target.value = "";
-                  onPick(picked);
-                }}
-              />
               <Button
                 variant="outline"
                 size="icon"
-                aria-label="Attach a photo"
-                data-testid="attach-image"
-                disabled={props.tombstone || !props.active || generating}
-                onClick={() => imageInput.current?.click()}
-              >
-                <span aria-hidden="true">📷</span>
-              </Button>
-              <Button
-                variant="outline"
-                size="icon"
-                aria-label="Attach a file"
+                aria-label="Attach a photo or file"
                 data-testid="attach"
                 disabled={props.tombstone || !props.active || generating}
                 onClick={() => fileInput.current?.click()}

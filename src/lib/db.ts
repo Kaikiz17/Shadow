@@ -3,15 +3,56 @@ import type { ChatMessage, ChatMeta, SecretPayload, StoredChat, VaultMeta } from
 import { chatTitle } from "./time";
 
 export const DB_NAME = "shadow";
+export const DB_NAME_KEY = "shadow-db-name";
 export const DB_OPEN_TIMEOUT = "The local database did not open in time.";
 const DB_VERSION = 1;
 const META_KEY = "vault";
 const OPEN_MS = 4_000;
+const WRITE_OPEN_MS = 1_500;
 const CLOSE_MS = 250;
 const DELETE_MS = 1_200;
 
+let activeName = DB_NAME;
 let dbPromise: Promise<IDBDatabase> | null = null;
 let disabled = false;
+let suspect = false;
+let pendingPointer: string | null = null;
+
+function readStoredName(): string {
+  try {
+    const stored = localStorage.getItem(DB_NAME_KEY);
+    if (stored && isDbName(stored)) return stored;
+  } catch {
+    /* private mode */
+  }
+  return DB_NAME;
+}
+
+function writeStoredName(name: string): void {
+  try {
+    localStorage.setItem(DB_NAME_KEY, name);
+  } catch {
+    /* private mode */
+  }
+}
+
+export function isDbName(value: string): boolean {
+  return value === DB_NAME || /^shadow-v\d+$/.test(value);
+}
+
+export function currentDbName(): string {
+  return activeName;
+}
+
+function nextDbName(): string {
+  return `shadow-v${Date.now()}`;
+}
+
+try {
+  activeName = readStoredName();
+} catch {
+  activeName = DB_NAME;
+}
 
 function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -56,6 +97,18 @@ function requestToPromise<T>(request: IDBRequest<T>): Promise<T> {
   });
 }
 
+function hasStores(db: IDBDatabase): boolean {
+  return db.objectStoreNames.contains("meta") && db.objectStoreNames.contains("chats");
+}
+
+function ensureStores(db: IDBDatabase): void {
+  if (!db.objectStoreNames.contains("meta")) db.createObjectStore("meta");
+  if (!db.objectStoreNames.contains("chats")) {
+    const store = db.createObjectStore("chats", { keyPath: "id" });
+    store.createIndex("byExpiry", "expiresAt");
+  }
+}
+
 export function resetDbCache(): void {
   dbPromise = null;
 }
@@ -88,25 +141,32 @@ export async function closeDatabase(): Promise<void> {
   await closeOpenConnection(pending);
 }
 
-function openDbOnce(): Promise<IDBDatabase> {
+function openDbOnce(name: string): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME, DB_VERSION);
+    let request: IDBOpenDBRequest;
+    try {
+      request = indexedDB.open(name, DB_VERSION);
+    } catch (error) {
+      reject(error instanceof Error ? error : new Error("Could not open the local database."));
+      return;
+    }
     request.onupgradeneeded = () => {
-      const db = request.result;
-      if (!db.objectStoreNames.contains("meta")) db.createObjectStore("meta");
-      if (!db.objectStoreNames.contains("chats")) {
-        const store = db.createObjectStore("chats", { keyPath: "id" });
-        store.createIndex("byExpiry", "expiresAt");
-      }
+      ensureStores(request.result);
     };
     request.onsuccess = () => {
       const db = request.result;
       db.onversionchange = () => {
         db.close();
         resetDbCache();
-        // Another tab wiped the vault. Reload this tab onto a fresh start.
+        // Another tab wiped or upgraded the vault. Close so we don't block it.
         if (!disabled) location.reload();
       };
+      if (db.version !== DB_VERSION || !hasStores(db)) {
+        db.close();
+        resetDbCache();
+        reject(new Error("The local database is the wrong version or is missing stores."));
+        return;
+      }
       resolve(db);
     };
     request.onerror = () => {
@@ -114,23 +174,74 @@ function openDbOnce(): Promise<IDBDatabase> {
       reject(request.error ?? new Error("Could not open the local database."));
     };
     request.onblocked = () => {
-      resetDbCache();
-      reject(new Error("Shadow's database is open in another tab. Close that tab and try again."));
+      // Wait for other tabs (they close on versionchange). Do not reject yet;
+      // the timeout on openDb will fire if they never release it.
     };
   });
 }
 
-export function openDb(): Promise<IDBDatabase> {
+function startOpen(ms: number): Promise<IDBDatabase> {
   if (disabled) return Promise.reject(new Error("The local database was cleared."));
   if (dbPromise) return dbPromise;
-  const opening = openDbOnce();
-  const timed = withTimeout(opening, OPEN_MS, DB_OPEN_TIMEOUT).catch((error) => {
+  const opening = openDbOnce(activeName);
+  const timed = withTimeout(opening, ms, DB_OPEN_TIMEOUT).catch((error) => {
+    suspect = true;
     if (dbPromise === timed) resetDbCache();
     void closeOpenConnection(opening);
     throw error;
   });
   dbPromise = timed;
   return timed;
+}
+
+export function openDb(): Promise<IDBDatabase> {
+  return startOpen(OPEN_MS);
+}
+
+/** Switch to a brand-new database name so a blocked or half-deleted "shadow" DB cannot prevent a new vault. */
+export async function rotateDatabase(): Promise<void> {
+  await closeDatabase();
+  disabled = false;
+  suspect = false;
+  activeName = nextDbName();
+  pendingPointer = activeName;
+  writeStoredName(activeName);
+  resetDbCache();
+  await startOpen(OPEN_MS);
+}
+
+/** After wipe clears storage, keep the fresh database name so the next load does not reopen a stuck "shadow" DB. */
+export function persistDbPointer(): void {
+  disabled = false;
+  suspect = false;
+  if (!pendingPointer) pendingPointer = nextDbName();
+  activeName = pendingPointer;
+  writeStoredName(activeName);
+  pendingPointer = null;
+  resetDbCache();
+}
+
+/** Open a database we can write to. Retries once, then rotates to a new name if it is still unusable. */
+export async function prepareWritableDatabase(): Promise<void> {
+  if (disabled || suspect) {
+    await rotateDatabase();
+    return;
+  }
+  const tryOpen = async (ms: number) => {
+    resetDbCache();
+    const db = await startOpen(ms);
+    if (!hasStores(db)) throw new Error("The local database is the wrong version or is missing stores.");
+  };
+  try {
+    await tryOpen(WRITE_OPEN_MS);
+  } catch {
+    await closeDatabase();
+    try {
+      await tryOpen(1_000);
+    } catch {
+      await rotateDatabase();
+    }
+  }
 }
 
 async function metaStore(mode: IDBTransactionMode) {
@@ -303,10 +414,8 @@ export async function deleteExpired(now = Date.now()): Promise<string[]> {
   return removed;
 }
 
-export async function deleteDatabase(): Promise<void> {
-  disableDatabase();
-  await closeDatabase();
-  await new Promise<void>((resolve) => {
+function deleteOneDatabase(name: string): Promise<void> {
+  return new Promise((resolve) => {
     let settled = false;
     const finish = () => {
       if (settled) return;
@@ -315,7 +424,7 @@ export async function deleteDatabase(): Promise<void> {
     };
     const timer = setTimeout(finish, DELETE_MS);
     try {
-      const request = indexedDB.deleteDatabase(DB_NAME);
+      const request = indexedDB.deleteDatabase(name);
       request.onsuccess = () => {
         clearTimeout(timer);
         finish();
@@ -324,14 +433,27 @@ export async function deleteDatabase(): Promise<void> {
         clearTimeout(timer);
         finish();
       };
-      // Another connection should close via onversionchange. Keep waiting until
-      // success or the timeout, then let the caller reload and finish the job.
+      // Other tabs should close via onversionchange. Don't finish early on blocked.
       request.onblocked = () => undefined;
     } catch {
       clearTimeout(timer);
       finish();
     }
   });
+}
+
+export async function deleteDatabase(): Promise<void> {
+  disableDatabase();
+  await closeDatabase();
+  const names = new Set<string>([activeName, DB_NAME]);
+  try {
+    const stored = localStorage.getItem(DB_NAME_KEY);
+    if (stored && isDbName(stored)) names.add(stored);
+  } catch {
+    /* private mode */
+  }
+  await Promise.race([Promise.all([...names].map(deleteOneDatabase)), new Promise<void>((resolve) => setTimeout(resolve, DELETE_MS))]);
+  pendingPointer = nextDbName();
 }
 
 function transactionDone(tx: IDBTransaction): Promise<void> {

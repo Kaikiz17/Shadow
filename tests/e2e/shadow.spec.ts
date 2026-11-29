@@ -158,9 +158,9 @@ test("image attach shows a thumbnail and the privacy note, desktop and mobile", 
   await page.goto("/");
   await createVault(page);
 
-  await expect(page.getByTestId("attach-image")).toBeVisible();
   await expect(page.getByTestId("attach")).toBeVisible();
-  await page.getByTestId("image-input").setInputFiles("tests/e2e/fixtures/aurora17.jpg");
+  await expect(page.getByTestId("attach-image")).toHaveCount(0);
+  await page.getByTestId("file-input").setInputFiles("tests/e2e/fixtures/aurora17.jpg");
   await expect(page.getByTestId("pending-attachment")).toBeVisible();
   await expect(page.getByTestId("attachment-chip")).toContainText(/aurora17/i);
   await expect(page.getByTestId("pending-attachment").locator("img")).toBeVisible();
@@ -169,7 +169,7 @@ test("image attach shows a thumbnail and the privacy note, desktop and mobile", 
   await page.screenshot({ path: "/workspace/shadow-shots/attach-desktop.png", fullPage: true });
 
   await page.setViewportSize({ width: 390, height: 844 });
-  await expect(page.getByTestId("attach-image")).toBeVisible();
+  await expect(page.getByTestId("attach")).toBeVisible();
   await expect(page.getByTestId("pending-attachment").locator("img")).toBeVisible();
   await expect(page.getByTestId("composer")).toBeVisible();
   await page.screenshot({ path: "/workspace/shadow-shots/attach-mobile.png", fullPage: true });
@@ -187,7 +187,7 @@ test("live vision: upload a photo and ask what is in it", async ({ page, baseURL
   await page.goto(livePages ? "/Shadow/" : "/");
   await createVault(page);
   await expect(page.getByTestId("model-name")).toHaveText("Shadow", { timeout: 20_000 });
-  await page.getByTestId("image-input").setInputFiles("tests/e2e/fixtures/aurora17.jpg");
+  await page.getByTestId("file-input").setInputFiles("tests/e2e/fixtures/aurora17.jpg");
   await expect(page.getByTestId("pending-attachment").locator("img")).toBeVisible();
   await page.getByTestId("composer").fill("What's in this picture? Describe the colors, shapes, and any text you can read.");
   await page.getByTestId("send").click();

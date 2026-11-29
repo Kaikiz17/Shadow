@@ -6,3 +6,6 @@
   Cross-Origin-Embedder-Policy: require-corp
   Cross-Origin-Resource-Policy: same-origin
   Permissions-Policy: camera=(), microphone=(), geolocation=()
+
+/cloud.json
+  Cache-Control: no-store, no-cache, must-revalidate

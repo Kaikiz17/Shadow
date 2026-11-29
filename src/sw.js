@@ -9,11 +9,15 @@ self.addEventListener("install", () => {
 
 self.addEventListener("activate", (event) => {
   event.waitUntil(
-    self.clients.claim().then(() =>
-      fetch(new URL("cloud.json", self.location.href), { cache: "no-store" })
-        .then((response) => rememberWake(response))
-        .catch(() => undefined),
-    ),
+    self.clients.claim().then(async () => {
+      await dropCachedCloudConfig();
+      try {
+        const response = await fetch(freshCloudUrl(), { cache: "no-store" });
+        rememberWake(response);
+      } catch {
+        /* the page will fetch cloud.json itself */
+      }
+    }),
   );
 });
 
@@ -40,14 +44,7 @@ self.addEventListener("fetch", (event) => {
   }
 
   if (url.origin === self.location.origin && url.pathname.endsWith("/cloud.json")) {
-    event.respondWith(
-      fetch(event.request)
-        .then((response) => {
-          rememberWake(response.clone());
-          return response;
-        })
-        .catch(() => new Response("{}", { headers: { "Content-Type": "application/json" } })),
-    );
+    event.respondWith(fetchCloudConfig());
     return;
   }
 
@@ -152,6 +149,37 @@ function notify(data) {
 
 // Encrypted chat tunnel, plus the optional always-on wake worker listed in cloud.json.
 let wakeOrigin = "";
+
+function freshCloudUrl() {
+  const url = new URL("cloud.json", self.registration.scope);
+  url.searchParams.set("t", String(Date.now()));
+  return url.href;
+}
+
+async function dropCachedCloudConfig() {
+  const names = await caches.keys();
+  await Promise.all(
+    names.map(async (name) => {
+      const cache = await caches.open(name);
+      const keys = await cache.keys();
+      await Promise.all(keys.filter((request) => new URL(request.url).pathname.endsWith("/cloud.json")).map((request) => cache.delete(request)));
+    }),
+  );
+}
+
+async function fetchCloudConfig() {
+  try {
+    const response = await fetch(freshCloudUrl(), { cache: "no-store" });
+    if (!response.ok) throw new Error(String(response.status));
+    rememberWake(response.clone());
+    const headers = new Headers(response.headers);
+    headers.set("Cache-Control", "no-store");
+    return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+  } catch {
+    // Never serve an empty config: that makes a live server look asleep.
+    return Response.error();
+  }
+}
 
 function rememberWake(response) {
   response

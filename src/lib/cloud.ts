@@ -74,7 +74,7 @@ async function verifyEndpoint(url: string): Promise<boolean> {
 }
 
 async function readConfig(): Promise<{ url: string; until: number | null; wake: string | null }> {
-  const cfg = await (await timed(`${import.meta.env.BASE_URL}cloud.json?t=${Date.now()}`, { cache: "no-store" }, CONNECT_MS)).json();
+  const cfg = await (await timed(`${import.meta.env.BASE_URL}cloud.json?t=${Date.now()}`, { cache: "no-store", headers: { "Cache-Control": "no-cache", Pragma: "no-cache" } }, CONNECT_MS)).json();
   const url = String(cfg.url || "");
   const until = typeof cfg.until === "number" ? cfg.until : null;
   const wake = typeof cfg.wake === "string" && validWake(cfg.wake) ? cfg.wake.replace(/\/$/, "") : null;

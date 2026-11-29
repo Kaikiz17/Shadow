@@ -7,6 +7,8 @@ import {
   deleteExpired,
   hasVault,
   listChats,
+  prepareWritableDatabase,
+  rotateDatabase,
   readVaultMeta,
   resetDbCache,
   saveChatMessages,
@@ -16,6 +18,15 @@ import {
 import { cancelGeneration } from "../lib/engine";
 import { wipeAndReload } from "../lib/wipe";
 import type { ChatMessage, ChatMeta } from "../types";
+
+function logVaultError(context: string, error: unknown): void {
+  try {
+    if (!new URLSearchParams(location.search).has("debug")) return;
+  } catch {
+    return;
+  }
+  console.error(`Shadow vault: ${context}`, error);
+}
 
 export type VaultPhase = "boot" | "create" | "unlock" | "ready";
 
@@ -114,11 +125,11 @@ export function useVault() {
       return;
     }
     setBusy(true);
-    try {
+    const writeNewVault = async () => {
       if (await hasVault()) {
         setPhase("unlock");
         setError("A vault already exists on this device. Unlock it, or wipe Shadow first.");
-        return;
+        return false;
       }
       const salt = crypto.getRandomValues(new Uint8Array(16));
       const key = await deriveKey(passphrase, salt, PBKDF2_ITERATIONS);
@@ -129,8 +140,20 @@ export function useVault() {
       setTombstone(false);
       remember([created]);
       setPhase("ready");
-    } catch {
-      setError("Couldn't create the vault. Try again.");
+      return true;
+    };
+    try {
+      await prepareWritableDatabase();
+      await writeNewVault();
+    } catch (error) {
+      logVaultError("create", error);
+      try {
+        await rotateDatabase();
+        await writeNewVault();
+      } catch (retryError) {
+        logVaultError("create-retry", retryError);
+        setError("Couldn't create the vault. Try again.");
+      }
     } finally {
       setBusy(false);
     }

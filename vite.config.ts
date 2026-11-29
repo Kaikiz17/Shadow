@@ -105,7 +105,7 @@ function securityPlugin(): Plugin {
       });
     },
     buildStart() {
-      const headerFile = ["/*", ...SECURITY_HEADERS.map((header) => `  ${header.key}: ${header.value}`), ""].join("\n");
+      const headerFile = ["/*", ...SECURITY_HEADERS.map((header) => `  ${header.key}: ${header.value}`), "", "/cloud.json", "  Cache-Control: no-store, no-cache, must-revalidate", ""].join("\n");
       writeFileSync(path.join(root, "public/_headers"), headerFile);
       writeFileSync(
         path.join(root, "vercel.json"),
@@ -155,7 +155,7 @@ export default defineConfig({
       injectManifest: {
         rollupFormat: "iife",
         globPatterns: ["**/*.{js,css,html,svg,png,ico,webmanifest,wasm,mjs,woff2}"],
-        globIgnores: ["**/models/**", "**/*.onnx", "**/*.onnx_data", "assets/*.wasm"],
+        globIgnores: ["**/models/**", "**/*.onnx", "**/*.onnx_data", "assets/*.wasm", "**/cloud.json"],
         maximumFileSizeToCacheInBytes: 32 * 1024 * 1024,
       },
     }),

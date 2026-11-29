@@ -58,7 +58,7 @@ async function cycle(page: Page, viewport: { width: number; height: number }, la
   await createVault(page);
   const reply = await sendAndWait(page, `Reply with one short sentence that includes the word ${label}.`);
   expect(reply.toLowerCase()).toContain(label.toLowerCase());
-  await page.getByTestId("image-input").setInputFiles(PHOTO);
+  await page.getByTestId("file-input").setInputFiles(PHOTO);
   await expect(page.getByTestId("pending-attachment").locator("img")).toBeVisible();
   const photo = await sendAndWait(page, "What's in this picture? Name any text you can read.", 90_000);
   expect(photo).toMatch(/aurora[- ]?17/i);

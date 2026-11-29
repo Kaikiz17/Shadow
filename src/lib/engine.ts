@@ -749,14 +749,20 @@ function friendlyLoadError(message: string): string {
 
 export function friendlyReplyError(error: unknown): string {
   const message = error instanceof Error ? error.message : "";
-  if (/waking|cloud is not|cloud unreachable|cloud asleep|unavailable/i.test(message)) {
+  if (/photo|image|mmproj|multimodal|vision/i.test(message)) {
+    return "Couldn't read that photo — try another.";
+  }
+  if (/^waking$|cloud is not connected|cloud asleep/i.test(message)) {
     return "Shadow is waking up — one moment. Try again shortly.";
   }
-  if (/too long|no first token|stalled|StuckError/i.test(message) || (error && error.constructor && error.constructor.name === "StuckError")) {
+  if (/too long|no first token|stalled|StuckError|Cloud stream stalled/i.test(message) || (error && error.constructor && error.constructor.name === "StuckError")) {
     return "The reply took too long. Tap Try again.";
   }
   if (/not ready/i.test(message)) return "Shadow isn't ready yet.";
   if (/still answering/i.test(message)) return "Shadow is still answering.";
+  if (/Cloud unreachable|Cloud error|Cloud is not/i.test(message)) {
+    return "Shadow couldn't send that just now. Tap Try again.";
+  }
   return "The reply didn't finish. Tap Try again.";
 }
 
@@ -1017,9 +1023,18 @@ function contentSize(content: CloudContent): number {
 /** Last turns for the cloud model: strictly alternating user/assistant, starting with a user turn (Mistral's template requires it). */
 export function cloudHistory(messages: ChatMessage[], max = 16): { role: "user" | "assistant"; content: CloudContent }[] {
   const out: { role: "user" | "assistant"; content: CloudContent }[] = [];
-  for (const m of messages) {
-    const picture = m.role === "user" ? imageDataUrl(m.attachment) : null;
-    const text = picture ? (m.content.trim() || "What is in this picture?") : messageForModel(m).trim();
+  let lastPicture = -1;
+  for (let i = 0; i < messages.length; i++) {
+    if (messages[i].role === "user" && imageDataUrl(messages[i].attachment)) lastPicture = i;
+  }
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i];
+    const picture = i === lastPicture ? imageDataUrl(m.attachment) : null;
+    const text = picture
+      ? (m.content.trim() || "What is in this picture?")
+      : m.role === "user" && m.attachment?.kind === "image"
+        ? `${m.content.trim() || "What is in this picture?"} (Earlier they attached a photo named "${m.attachment.name}".)`
+        : messageForModel(m).trim();
     if (!text && !picture) continue;
     const content: CloudContent = picture
       ? [
@@ -1089,9 +1104,16 @@ export async function generateReply(
         if (ctl.signal.aborted) return { text: streamed, tokens: 0, tokensPerSec: 0 };
         // Keep a half-finished reply rather than starting over.
         if (error instanceof CloudError && error.partial && streamed.trim()) return { text: streamed, tokens: 0, tokensPerSec: 0 };
-        console.info("Shadow: encrypted reply unavailable", error instanceof Error ? error.message : error);
-        emit({ cloud: "asleep" });
-        if (!localMode()) throw new Error("waking");
+        const detail = error instanceof Error ? error.message : String(error);
+        console.info("Shadow: encrypted reply unavailable", detail);
+        const hasImage = messages.some((message) => message.attachment?.kind === "image");
+        const stillUp = await checkCloud();
+        if (!stillUp) {
+          emit({ cloud: "asleep" });
+          if (!localMode()) throw new Error("waking");
+        }
+        if (hasImage) throw new Error("Couldn't read that photo — try another.");
+        if (!localMode()) throw error instanceof Error ? error : new Error(detail);
         onReset?.();
         void refreshCloud();
       } finally {

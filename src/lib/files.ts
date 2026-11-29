@@ -8,8 +8,7 @@ const MAX_IMAGE_BYTES = 25 * 1024 * 1024;
 const MAX_EDGE = 1024;
 const MAX_DATA_URL = 1_200_000;
 
-export const ACCEPT = ".txt,.md,.csv,.tsv,.json,.xml,.yaml,.yml,.log,.html,.css,.js,.ts,.tsx,.jsx,.py,.java,.c,.cpp,.cs,.go,.rs,.rb,.php,.swift,.sh,.sql,text/*,application/pdf";
-export const ACCEPT_IMAGES = "image/*";
+export const ACCEPT = "image/*,.txt,.md,.csv,.tsv,.json,.xml,.yaml,.yml,.log,.html,.css,.js,.ts,.tsx,.jsx,.py,.java,.c,.cpp,.cs,.go,.rs,.rb,.php,.swift,.sh,.sql,text/*,application/pdf";
 
 export class AttachmentError extends Error {}
 
