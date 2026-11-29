@@ -2,17 +2,19 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { PBKDF2_ITERATIONS, VERIFIER_TEXT, decryptUtf8, deriveKey, encryptUtf8 } from "../lib/crypto";
 import {
   createChat,
+  DB_OPEN_TIMEOUT,
   deleteChat,
-  deleteDatabase,
   deleteExpired,
   hasVault,
   listChats,
   readVaultMeta,
+  resetDbCache,
   saveChatMessages,
   setChatTtl,
   writeVaultMeta,
 } from "../lib/db";
 import { cancelGeneration } from "../lib/engine";
+import { wipeAndReload } from "../lib/wipe";
 import type { ChatMessage, ChatMeta } from "../types";
 
 export type VaultPhase = "boot" | "create" | "unlock" | "ready";
@@ -47,12 +49,24 @@ export function useVault() {
 
   useEffect(() => {
     let cancelled = false;
-    hasVault()
+    const boot = Promise.race([
+      hasVault(),
+      new Promise<boolean>((_, reject) => {
+        window.setTimeout(() => reject(new Error(DB_OPEN_TIMEOUT)), 4_000);
+      }),
+    ]);
+    boot
       .then((exists) => {
         if (!cancelled) setPhase(exists ? "unlock" : "create");
       })
-      .catch(() => {
+      .catch((error: unknown) => {
         if (cancelled) return;
+        const message = error instanceof Error ? error.message : "";
+        if (message === DB_OPEN_TIMEOUT) {
+          resetDbCache();
+          setPhase("create");
+          return;
+        }
         setError("This browser blocked local storage.");
         setPhase("create");
       });
@@ -239,24 +253,13 @@ export function useVault() {
     setChats((current) => sortChats(current.map((chat) => (chat.id === id ? merged : chat))));
   }
 
-  /** Forgot passphrase: delete the encrypted chats and vault check. Cached model files are kept. */
+  /** Forgot passphrase: delete the encrypted chats and vault check, then reload to a fresh start. */
   async function resetVault() {
-    cancelGeneration();
     setBusy(true);
     try {
-      await deleteDatabase();
-      keyRef.current = null;
-      cacheRef.current = new Map();
-      activeRef.current = null;
-      setChats([]);
-      setActiveId(null);
-      setMessages([]);
-      setTombstone(false);
-      setError(null);
-      setPhase("create");
+      await wipeAndReload();
     } catch {
       setError("Couldn't reset the vault. Try again.");
-    } finally {
       setBusy(false);
     }
   }

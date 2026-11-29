@@ -35,3 +35,21 @@ describe("persona prompt", () => {
     expect(file).toBe(PERSONA_PROMPT);
   });
 });
+
+describe("vault metadata", () => {
+  it("accepts a complete vault record and rejects missing or empty fields", async () => {
+    const { isVaultMeta } = await import("../../src/lib/db");
+    const valid = {
+      salt: new Uint8Array(16).fill(1),
+      iterations: 210_000,
+      iv: new Uint8Array(12).fill(2),
+      verifier: new Uint8Array(32).fill(3).buffer,
+    };
+    expect(isVaultMeta(valid)).toBe(true);
+    expect(isVaultMeta(null)).toBe(false);
+    expect(isVaultMeta({})).toBe(false);
+    expect(isVaultMeta({ ...valid, salt: new Uint8Array() })).toBe(false);
+    expect(isVaultMeta({ ...valid, iterations: 0 })).toBe(false);
+    expect(isVaultMeta({ ...valid, verifier: undefined })).toBe(false);
+  });
+});

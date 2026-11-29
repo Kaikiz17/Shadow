@@ -3,10 +3,51 @@ import type { ChatMessage, ChatMeta, SecretPayload, StoredChat, VaultMeta } from
 import { chatTitle } from "./time";
 
 export const DB_NAME = "shadow";
+export const DB_OPEN_TIMEOUT = "The local database did not open in time.";
 const DB_VERSION = 1;
 const META_KEY = "vault";
+const OPEN_MS = 4_000;
+const CLOSE_MS = 250;
+const DELETE_MS = 1_200;
 
 let dbPromise: Promise<IDBDatabase> | null = null;
+let disabled = false;
+
+function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(message)), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
+function hasBytes(value: unknown): boolean {
+  if (value instanceof ArrayBuffer) return value.byteLength > 0;
+  if (ArrayBuffer.isView(value)) return value.byteLength > 0;
+  return false;
+}
+
+/** True when stored vault metadata is complete enough to unlock. */
+export function isVaultMeta(value: unknown): value is VaultMeta {
+  if (!value || typeof value !== "object") return false;
+  const meta = value as Partial<VaultMeta>;
+  return (
+    hasBytes(meta.salt) &&
+    typeof meta.iterations === "number" &&
+    Number.isFinite(meta.iterations) &&
+    meta.iterations > 0 &&
+    hasBytes(meta.iv) &&
+    hasBytes(meta.verifier)
+  );
+}
 
 function requestToPromise<T>(request: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -19,9 +60,36 @@ export function resetDbCache(): void {
   dbPromise = null;
 }
 
-export function openDb(): Promise<IDBDatabase> {
-  if (dbPromise) return dbPromise;
-  dbPromise = new Promise((resolve, reject) => {
+export function disableDatabase(): void {
+  disabled = true;
+}
+
+async function closeOpenConnection(promise: Promise<IDBDatabase> | null): Promise<void> {
+  if (!promise) return;
+  try {
+    const db = await withTimeout(promise, CLOSE_MS, "close-timeout");
+    db.close();
+  } catch {
+    void promise
+      .then((db) => {
+        try {
+          db.close();
+        } catch {
+          /* already closed */
+        }
+      })
+      .catch(() => undefined);
+  }
+}
+
+export async function closeDatabase(): Promise<void> {
+  const pending = dbPromise;
+  resetDbCache();
+  await closeOpenConnection(pending);
+}
+
+function openDbOnce(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
     const request = indexedDB.open(DB_NAME, DB_VERSION);
     request.onupgradeneeded = () => {
       const db = request.result;
@@ -36,6 +104,8 @@ export function openDb(): Promise<IDBDatabase> {
       db.onversionchange = () => {
         db.close();
         resetDbCache();
+        // Another tab wiped the vault. Reload this tab onto a fresh start.
+        if (!disabled) location.reload();
       };
       resolve(db);
     };
@@ -48,7 +118,19 @@ export function openDb(): Promise<IDBDatabase> {
       reject(new Error("Shadow's database is open in another tab. Close that tab and try again."));
     };
   });
-  return dbPromise;
+}
+
+export function openDb(): Promise<IDBDatabase> {
+  if (disabled) return Promise.reject(new Error("The local database was cleared."));
+  if (dbPromise) return dbPromise;
+  const opening = openDbOnce();
+  const timed = withTimeout(opening, OPEN_MS, DB_OPEN_TIMEOUT).catch((error) => {
+    if (dbPromise === timed) resetDbCache();
+    void closeOpenConnection(opening);
+    throw error;
+  });
+  dbPromise = timed;
+  return timed;
 }
 
 async function metaStore(mode: IDBTransactionMode) {
@@ -59,7 +141,7 @@ async function metaStore(mode: IDBTransactionMode) {
 export async function readVaultMeta(): Promise<VaultMeta | null> {
   const store = await metaStore("readonly");
   const value = await requestToPromise(store.get(META_KEY));
-  return (value as VaultMeta | undefined) ?? null;
+  return isVaultMeta(value) ? value : null;
 }
 
 export async function writeVaultMeta(meta: VaultMeta): Promise<void> {
@@ -222,20 +304,33 @@ export async function deleteExpired(now = Date.now()): Promise<string[]> {
 }
 
 export async function deleteDatabase(): Promise<void> {
-  if (dbPromise) {
+  disableDatabase();
+  await closeDatabase();
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    const timer = setTimeout(finish, DELETE_MS);
     try {
-      const db = await dbPromise;
-      db.close();
+      const request = indexedDB.deleteDatabase(DB_NAME);
+      request.onsuccess = () => {
+        clearTimeout(timer);
+        finish();
+      };
+      request.onerror = () => {
+        clearTimeout(timer);
+        finish();
+      };
+      // Another connection should close via onversionchange. Keep waiting until
+      // success or the timeout, then let the caller reload and finish the job.
+      request.onblocked = () => undefined;
     } catch {
-      /* already broken */
+      clearTimeout(timer);
+      finish();
     }
-  }
-  resetDbCache();
-  await new Promise<void>((resolve, reject) => {
-    const request = indexedDB.deleteDatabase(DB_NAME);
-    request.onsuccess = () => resolve();
-    request.onerror = () => reject(request.error);
-    request.onblocked = () => resolve();
   });
 }
 
